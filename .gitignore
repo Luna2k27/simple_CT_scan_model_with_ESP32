@@ -1,0 +1,30 @@
+# Rust / Cargo build outputs
+/target/
+**/*.rs.bk
+*.pdb
+
+# Machine-local Cargo target-dir workaround (non-ASCII path on Windows GNU)
+/.cargo/config.toml
+
+# Logs and temporary files
+*.log
+*.tmp
+
+# OS & Editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Local scan & project data (keep directory placeholders)
+/data/scans/*
+!/data/scans/.gitkeep
+/data/pointclouds/*
+!/data/pointclouds/.gitkeep
+/data/models/*
+!/data/models/.gitkeep
+/data/projects/*
+!/data/projects/.gitkeep

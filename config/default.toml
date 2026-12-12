@@ -1,0 +1,21 @@
+[app]
+workspace_name = "Default Workspace"
+window_width = 1366.0
+window_height = 768.0
+sidebar_collapsed = false
+default_module = "overview"
+
+[logging]
+level = "info"
+
+[hardware]
+default_baud_rate = 115200
+auto_refresh_ports = false
+connection_timeout_ms = 2000
+
+[paths]
+data_dir = "data"
+scans_dir = "data/scans"
+pointclouds_dir = "data/pointclouds"
+models_dir = "data/models"
+projects_dir = "data/projects"
