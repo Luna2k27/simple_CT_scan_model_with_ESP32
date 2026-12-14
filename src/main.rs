@@ -1,7 +1,7 @@
 mod app;
 mod core;
 mod modules;
-mod services;
+mod subsystems;
 mod ui;
 mod utils;
 

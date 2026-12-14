@@ -1,12 +1,21 @@
 [app]
 workspace_name = "Default Workspace"
-window_width = 1366.0
-window_height = 768.0
+theme = "light"
+window_width = 1400.0
+window_height = 840.0
 sidebar_collapsed = false
-default_module = "overview"
+inspector_open = true
+default_module = "workspace"
 
 [logging]
 level = "info"
+
+[python]
+venv_dir = "python_engine/.venv"
+# Leave empty to resolve python_engine/.venv/Scripts/python.exe automatically.
+python_executable = ""
+worker_module = "scanner_engine.worker"
+protocol_version = "1.0"
 
 [hardware]
 default_baud_rate = 115200

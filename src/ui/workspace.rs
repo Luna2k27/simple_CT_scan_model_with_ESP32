@@ -5,46 +5,29 @@ use crate::core::module_interface::ModuleContext;
 use crate::core::module_registry::ModuleRegistry;
 use crate::core::navigation::module_ids;
 use crate::ui::components::empty_state::empty_state;
-use crate::ui::theme::ThemeColors;
+use crate::ui::theme::ThemePalette;
 
 pub fn render_workspace(
     egui_ctx: &egui::Context,
     registry: &mut ModuleRegistry,
     ctx: &mut ModuleContext<'_>,
 ) {
-    let frame = Frame::new()
-        .fill(ThemeColors::BG_MAIN)
-        .inner_margin(Margin::same(20));
+    let p = ThemePalette::for_mode(ctx.state.theme);
+    let frame = Frame::new().fill(p.bg_main).inner_margin(Margin::same(20));
 
     egui::CentralPanel::default().frame(frame).show(egui_ctx, |ui| {
         if let Some((level, message)) = ctx.state.banner.clone() {
             let (bg, border, fg) = match level {
-                NotificationLevel::Info => (
-                    ThemeColors::ACCENT_SOFT,
-                    ThemeColors::ACCENT,
-                    ThemeColors::ACCENT,
-                ),
-                NotificationLevel::Success => (
-                    ThemeColors::SUCCESS_SOFT,
-                    ThemeColors::SUCCESS,
-                    ThemeColors::SUCCESS,
-                ),
-                NotificationLevel::Warning => (
-                    ThemeColors::WARNING_SOFT,
-                    ThemeColors::WARNING,
-                    ThemeColors::WARNING,
-                ),
-                NotificationLevel::Error => (
-                    ThemeColors::ERROR_SOFT,
-                    ThemeColors::ERROR,
-                    ThemeColors::ERROR,
-                ),
+                NotificationLevel::Info => (p.accent_soft, p.accent, p.accent),
+                NotificationLevel::Success => (p.success_soft, p.success, p.success),
+                NotificationLevel::Warning => (p.warning_soft, p.warning, p.warning),
+                NotificationLevel::Error => (p.error_soft, p.error, p.error),
             };
 
             Frame::new()
                 .fill(bg)
                 .stroke(Stroke::new(1.0_f32, border))
-                .corner_radius(CornerRadius::same(4))
+                .corner_radius(CornerRadius::same(5))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -74,14 +57,15 @@ pub fn render_workspace(
                 ui.vertical_centered(|ui| {
                     empty_state(
                         ui,
-                        "overview",
+                        "workspace",
                         "Module Not Found",
                         &format!("No module registered with identifier '{active_id}'."),
                     );
                     ui.add_space(10.0);
-                    if ui.button("Return to Overview").clicked() {
-                        ctx.events
-                            .publish(AppEvent::NavigateToModule(module_ids::OVERVIEW.to_string()));
+                    if ui.button("Return to Workspace").clicked() {
+                        ctx.events.publish(AppEvent::NavigateToModule(
+                            module_ids::WORKSPACE.to_string(),
+                        ));
                     }
                 });
             });

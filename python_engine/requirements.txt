@@ -1,0 +1,16 @@
+# 3D Scanner Studio - Python Engine Dependencies
+# Milestone 2+ Camera & Computer Vision dependencies:
+numpy>=1.26,<3.0
+opencv-python>=4.9
+cv2-enumerate-cameras>=1.3
+Pillow>=10.0
+pydantic>=2.6
+PyYAML>=6.0
+
+# 3D Point Cloud, Mesh & Photogrammetry (Milestone 4+)
+# Note: Verify wheel availability for your Python version (3.11 recommended).
+open3d>=0.18
+pycolmap>=0.6
+
+# Packaging (Milestone 7)
+pyinstaller>=6.0

@@ -5,8 +5,7 @@ use crate::core::events::AppEvent;
 use crate::core::module_interface::{AppModule, ModuleContext, ModuleDescriptor};
 use crate::core::navigation::NavItem;
 
-/// Central registry holding all active feature modules in deterministic order.
-/// Designed so future plugin loaders can register modules dynamically at startup.
+/// Central registry holding all studio modules in deterministic navigation order.
 #[derive(Default)]
 pub struct ModuleRegistry {
     modules: Vec<Box<dyn AppModule>>,
@@ -21,7 +20,7 @@ impl ModuleRegistry {
     pub fn register(&mut self, module: Box<dyn AppModule>) -> Result<(), AppError> {
         let id = module.id().to_string();
         if self.index_by_id.contains_key(&id) {
-            return Err(AppError::TaskError(format!(
+            return Err(AppError::ModuleNotFound(format!(
                 "Duplicate module registration attempted for '{id}'"
             )));
         }
@@ -53,7 +52,7 @@ impl ModuleRegistry {
                 id: m.id().to_string(),
                 title: m.title().to_string(),
                 icon: m.icon().to_string(),
-                category: m.category(),
+                section: m.section(),
             })
             .collect()
     }
@@ -72,7 +71,7 @@ impl ModuleRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::navigation::ModuleCategory;
+    use crate::core::navigation::ModuleSection;
 
     struct DummyModule(&'static str);
 
@@ -84,23 +83,24 @@ mod tests {
             "Dummy"
         }
         fn icon(&self) -> &str {
-            "D"
+            "workspace"
         }
-        fn category(&self) -> Option<ModuleCategory> {
-            Some(ModuleCategory::CoreWorkspace)
+        fn section(&self) -> ModuleSection {
+            ModuleSection::Primary
         }
         fn description(&self) -> &str {
             "Dummy test module"
         }
         fn ui(&mut self, _ui: &mut egui::Ui, _ctx: &mut ModuleContext<'_>) {}
+        fn inspector_ui(&mut self, _ui: &mut egui::Ui, _ctx: &mut ModuleContext<'_>) {}
     }
 
     #[test]
     fn prevents_duplicate_module_ids() {
         let mut reg = ModuleRegistry::new();
-        reg.register(Box::new(DummyModule("overview"))).unwrap();
-        let dup = reg.register(Box::new(DummyModule("overview")));
+        reg.register(Box::new(DummyModule("workspace"))).unwrap();
+        let dup = reg.register(Box::new(DummyModule("workspace")));
         assert!(dup.is_err());
-        assert!(reg.contains("overview"));
+        assert!(reg.contains("workspace"));
     }
 }

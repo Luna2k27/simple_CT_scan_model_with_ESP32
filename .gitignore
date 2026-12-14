@@ -6,6 +6,14 @@
 # Machine-local Cargo target-dir workaround (non-ASCII path on Windows GNU)
 /.cargo/config.toml
 
+# Python virtual environment and bytecode caches
+/python_engine/.venv/
+**/__pycache__/
+**/*.py[cod]
+*.egg-info/
+/python_engine/dist/
+/python_engine/build/
+
 # Logs and temporary files
 *.log
 *.tmp

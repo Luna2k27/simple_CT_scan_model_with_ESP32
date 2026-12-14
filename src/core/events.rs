@@ -1,5 +1,9 @@
 use std::collections::VecDeque;
 
+use crate::core::app_state::{ConfirmAction, ThemeMode};
+use crate::subsystems::camera::{CameraDeviceInfo, TargetLockState};
+use crate::subsystems::scanning::CapturedFrameInfo;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum NotificationLevel {
@@ -9,11 +13,87 @@ pub enum NotificationLevel {
     Error,
 }
 
-/// Internal application event type enabling decoupled module communication.
+/// Internal application event type enabling decoupled subsystem and module communication.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub enum AppEvent {
     NavigateToModule(String),
+    ThemeChanged(ThemeMode),
+    SaveCurrentProjectRequested,
+    ProjectSaved {
+        name: String,
+    },
+    PythonEngineStatusRequested,
+    PythonEngineReady {
+        python_version: String,
+        protocol_version: String,
+    },
+    PythonEngineFailed(String),
+    DetectCamerasRequested,
+    CamerasDetected(Vec<CameraDeviceInfo>),
+    StartCameraRequested {
+        device_id: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    StopCameraRequested,
+    UpdateCameraControlsRequested {
+        brightness: Option<f64>,
+        contrast: Option<f64>,
+        exposure: Option<f64>,
+    },
+    CameraStarted {
+        device_id: String,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    CameraStopped,
+    CameraDisconnected(String),
+    LockTargetPointRequested {
+        x: f32,
+        y: f32,
+    },
+    LockTargetBoxRequested {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    },
+    ClearTargetRequested,
+    TargetLockUpdated(TargetLockState),
+    SetPolyhedronRecognitionRequested {
+        enabled: bool,
+        expected_lateral_faces: Option<usize>,
+    },
+    StartScanSessionRequested,
+    CaptureFrameRequested,
+    DeleteCapturedFrameRequested {
+        frame_id: String,
+    },
+    FinishScanSessionRequested,
+    CancelScanSessionRequested,
+    ScanSessionStarted {
+        scan_id: String,
+        session_dir: String,
+    },
+    ScanFrameCaptured(CapturedFrameInfo),
+    ScanFrameDeleted {
+        frame_id: String,
+    },
+    ScanSessionFinished {
+        scan_id: String,
+        frame_count: usize,
+    },
+    ScanSessionCancelled,
+    StartReconstructionRequested {
+        scan_dir: String,
+    },
+    CancelReconstructionRequested,
+    LoadScanModelRequested {
+        scan_id: String,
+    },
     HardwareConnected {
         port: String,
         baud_rate: u32,
@@ -22,34 +102,13 @@ pub enum AppEvent {
         reason: Option<String>,
     },
     HardwareError(String),
-    ScanStarted {
-        scan_id: String,
-    },
-    ScanCompleted {
-        scan_id: String,
-    },
-    ScanFailed {
-        scan_id: String,
-        error: String,
-    },
-    PointCloudLoaded {
-        name: String,
-        point_count: usize,
-    },
-    MeshGenerated {
-        name: String,
-        triangle_count: usize,
-    },
-    SlicePositionChanged {
-        position_mm: f32,
-    },
     TaskStarted {
         task_id: u64,
         label: String,
     },
     TaskProgress {
         task_id: u64,
-        progress: f32,
+        progress: Option<f32>,
         message: String,
     },
     TaskCompleted {
@@ -60,16 +119,19 @@ pub enum AppEvent {
         task_id: u64,
         error: String,
     },
-    SerialCommandSent(String),
-    SerialMessageReceived(String),
+    ConfirmActionExecuted(ConfirmAction),
     SettingsUpdated,
+    LogMessage {
+        level: String,
+        source: String,
+        message: String,
+    },
     Notification {
         level: NotificationLevel,
         message: String,
     },
 }
 
-/// Lightweight FIFO event queue owned by the application shell.
 #[derive(Debug, Default)]
 pub struct EventBus {
     queue: VecDeque<AppEvent>,
@@ -102,15 +164,12 @@ mod tests {
     fn event_bus_preserves_fifo_order() {
         let mut bus = EventBus::new();
         bus.publish(AppEvent::NavigateToModule("scanner".into()));
-        bus.publish(AppEvent::SlicePositionChanged { position_mm: 12.5 });
+        bus.publish(AppEvent::ThemeChanged(ThemeMode::Dark));
 
         let drained = bus.drain();
         assert_eq!(drained.len(), 2);
         assert!(matches!(&drained[0], AppEvent::NavigateToModule(id) if id == "scanner"));
-        assert!(matches!(
-            &drained[1],
-            AppEvent::SlicePositionChanged { position_mm } if (*position_mm - 12.5).abs() < f32::EPSILON
-        ));
+        assert!(matches!(&drained[1], AppEvent::ThemeChanged(ThemeMode::Dark)));
         assert!(bus.is_empty());
     }
 }

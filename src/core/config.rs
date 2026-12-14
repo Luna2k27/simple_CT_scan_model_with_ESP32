@@ -12,6 +12,7 @@ pub const DEFAULT_CONFIG_PATH: &str = "config/default.toml";
 pub struct AppConfig {
     pub app: AppSettings,
     pub logging: LoggingConfig,
+    pub python: PythonConfig,
     pub hardware: HardwareConfig,
     pub paths: PathsConfig,
 }
@@ -20,9 +21,11 @@ pub struct AppConfig {
 #[serde(default)]
 pub struct AppSettings {
     pub workspace_name: String,
+    pub theme: String,
     pub window_width: f32,
     pub window_height: f32,
     pub sidebar_collapsed: bool,
+    pub inspector_open: bool,
     pub default_module: String,
 }
 
@@ -30,6 +33,15 @@ pub struct AppSettings {
 #[serde(default)]
 pub struct LoggingConfig {
     pub level: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PythonConfig {
+    pub venv_dir: String,
+    pub python_executable: String,
+    pub worker_module: String,
+    pub protocol_version: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,6 +67,7 @@ impl Default for AppConfig {
         Self {
             app: AppSettings::default(),
             logging: LoggingConfig::default(),
+            python: PythonConfig::default(),
             hardware: HardwareConfig::default(),
             paths: PathsConfig::default(),
         }
@@ -65,10 +78,12 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             workspace_name: "Default Workspace".to_string(),
-            window_width: 1366.0,
-            window_height: 768.0,
+            theme: "light".to_string(),
+            window_width: 1400.0,
+            window_height: 840.0,
             sidebar_collapsed: false,
-            default_module: "overview".to_string(),
+            inspector_open: true,
+            default_module: "workspace".to_string(),
         }
     }
 }
@@ -77,6 +92,17 @@ impl Default for LoggingConfig {
     fn default() -> Self {
         Self {
             level: "info".to_string(),
+        }
+    }
+}
+
+impl Default for PythonConfig {
+    fn default() -> Self {
+        Self {
+            venv_dir: "python_engine/.venv".to_string(),
+            python_executable: String::new(),
+            worker_module: "scanner_engine.worker".to_string(),
+            protocol_version: "1.0".to_string(),
         }
     }
 }
@@ -144,21 +170,24 @@ mod tests {
     fn parses_valid_toml_config() {
         let toml_src = r#"
 [app]
-workspace_name = "Lab Bench 1"
-window_width = 1920.0
-window_height = 1080.0
+workspace_name = "Photogrammetry Bench"
+theme = "dark"
+window_width = 1600.0
+window_height = 900.0
 sidebar_collapsed = true
+inspector_open = false
 default_module = "scanner"
 
-[hardware]
-default_baud_rate = 9600
+[python]
+venv_dir = "python_engine/.venv"
+protocol_version = "1.0"
 "#;
         let cfg: AppConfig = toml::from_str(toml_src).expect("valid TOML should parse");
-        assert_eq!(cfg.app.workspace_name, "Lab Bench 1");
-        assert_eq!(cfg.app.window_width, 1920.0);
+        assert_eq!(cfg.app.workspace_name, "Photogrammetry Bench");
+        assert_eq!(cfg.app.theme, "dark");
         assert!(cfg.app.sidebar_collapsed);
-        assert_eq!(cfg.hardware.default_baud_rate, 9600);
-        assert_eq!(cfg.logging.level, "info");
+        assert!(!cfg.app.inspector_open);
+        assert_eq!(cfg.python.protocol_version, "1.0");
     }
 
     #[test]

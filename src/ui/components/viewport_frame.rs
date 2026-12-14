@@ -1,8 +1,8 @@
 use egui::{CornerRadius, Margin, Pos2, RichText, Stroke, Vec2};
 
-use crate::ui::theme::ThemeColors;
+use crate::ui::theme::ThemePalette;
 
-/// Framed engineering viewport ready for 2D overlays, camera feeds, or wgpu 3D callbacks.
+#[allow(dead_code)]
 pub fn viewport_frame(
     ui: &mut egui::Ui,
     min_height: f32,
@@ -10,15 +10,15 @@ pub fn viewport_frame(
     overlay_title: &str,
     overlay_subtitle: &str,
 ) {
+    let p = ThemePalette::from_ui(ui);
     egui::Frame::new()
-        .fill(ThemeColors::BG_MAIN)
-        .stroke(Stroke::new(1.0_f32, ThemeColors::BORDER))
-        .corner_radius(CornerRadius::same(4))
+        .fill(p.bg_main)
+        .stroke(Stroke::new(1.0_f32, p.border))
+        .corner_radius(CornerRadius::same(6))
         .inner_margin(Margin::same(0))
         .show(ui, |ui| {
-            // Top toolbar strip
             egui::Frame::new()
-                .fill(ThemeColors::BG_SIDEBAR)
+                .fill(p.bg_sidebar)
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
@@ -28,17 +28,16 @@ pub fn viewport_frame(
 
             ui.separator();
 
-            // Main canvas surface with subtle engineering grid
             let avail_w = ui.available_width().max(240.0);
             let avail_h = ui.available_height().max(min_height);
             let (rect, _resp) =
                 ui.allocate_exact_size(Vec2::new(avail_w, avail_h), egui::Sense::hover());
 
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 0.0, ThemeColors::BG_MAIN);
+            painter.rect_filled(rect, 0.0, p.bg_main);
 
             let grid_step = 32.0;
-            let grid_stroke = Stroke::new(1.0_f32, ThemeColors::BG_SECONDARY);
+            let grid_stroke = Stroke::new(1.0_f32, p.bg_secondary);
             let mut x = rect.left() + grid_step;
             while x < rect.right() {
                 painter.line_segment(
@@ -56,7 +55,6 @@ pub fn viewport_frame(
                 y += grid_step;
             }
 
-            // Center empty-viewport message
             let center_rect = egui::Rect::from_center_size(
                 rect.center(),
                 Vec2::new(340.0_f32.min(rect.width() - 24.0), 88.0),
@@ -67,13 +65,13 @@ pub fn viewport_frame(
                     RichText::new(overlay_title)
                         .size(15.0)
                         .strong()
-                        .color(ThemeColors::TEXT_PRIMARY),
+                        .color(p.text_primary),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(overlay_subtitle)
                         .size(12.5)
-                        .color(ThemeColors::TEXT_SECONDARY),
+                        .color(p.text_secondary),
                 );
             });
         });

@@ -1,6 +1,9 @@
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use crate::core::app_state::AppState;
+use crate::core::app_state::{
+    AppState, CameraConnectionStatus, ConfirmAction, OperationProgress,
+};
 use crate::core::config::AppConfig;
 use crate::core::error::AppError;
 use crate::core::events::{AppEvent, EventBus, NotificationLevel};
@@ -9,14 +12,20 @@ use crate::core::module_registry::ModuleRegistry;
 use crate::core::navigation::{module_ids, NavItem};
 use crate::core::task_manager::TaskManager;
 use crate::modules::register_builtin_modules;
-use crate::services::Services;
+use crate::subsystems::camera::{
+    CameraControls, CameraDeviceInfo, PolyhedronLiveState, TargetLockState,
+};
+use crate::subsystems::reconstruction::{ReconstructionReport, ReconstructionRunState};
+use crate::subsystems::scanning::{CapturedFrameInfo, ScanSessionStatus, ScanningSubsystem};
+use crate::subsystems::vision::{update_python_status, EngineResponse, WorkerOutput};
+use crate::subsystems::Subsystems;
 use crate::ui;
 
 pub struct ScannerStudioApp {
     state: AppState,
     events: EventBus,
     tasks: TaskManager,
-    services: Services,
+    subsystems: Subsystems,
     registry: ModuleRegistry,
     nav_items: Vec<NavItem>,
 }
@@ -27,32 +36,38 @@ impl ScannerStudioApp {
         config: AppConfig,
         startup_warning: Option<String>,
     ) -> anyhow::Result<Self> {
-        ui::theme::apply_theme(&cc.egui_ctx);
-
         let mut state = AppState::from_config(config, startup_warning);
+        ui::theme::apply_theme(&cc.egui_ctx, state.theme);
+
         let mut events = EventBus::new();
         let mut tasks = TaskManager::new()?;
-        let mut services = Services::new();
+        let mut subsystems = Subsystems::new();
 
-        if let Err(err) = services.storage.ensure_directories(&state.config.paths) {
+        if let Err(err) = subsystems.storage.ensure_directories(&state.config.paths) {
             tracing::warn!(error = %err, "Unable to verify workspace data directories");
-            state.banner = Some((NotificationLevel::Warning, err.user_message()));
+            let msg = err.user_message();
+            state.push_log("WARN", "Storage", &msg);
+            state.banner = Some((NotificationLevel::Warning, msg));
         }
+
+        subsystems
+            .reconstruction
+            .refresh_saved_scans(std::path::Path::new(&state.config.paths.scans_dir));
 
         let mut registry = ModuleRegistry::new();
         register_builtin_modules(&mut registry)?;
 
-        services.registered_modules = registry.descriptors();
+        subsystems.registered_modules = registry.descriptors();
         let nav_items = registry.nav_items();
 
         if !registry.contains(&state.active_module_id) {
             let missing = state.active_module_id.clone();
-            tracing::warn!(module_id = %missing, "Configured default_module is not registered; falling back to overview");
+            tracing::warn!(module_id = %missing, "Configured default_module is unavailable; falling back to workspace");
             state.banner = Some((
                 NotificationLevel::Warning,
-                format!("Default module '{missing}' is unavailable; opened Overview instead."),
+                format!("Default module '{missing}' is unavailable; opened Workspace instead."),
             ));
-            state.active_module_id = module_ids::OVERVIEW.to_string();
+            state.active_module_id = module_ids::WORKSPACE.to_string();
         }
 
         let active_id = state.active_module_id.clone();
@@ -61,24 +76,560 @@ impl ScannerStudioApp {
                 state: &mut state,
                 events: &mut events,
                 tasks: &mut tasks,
-                services: &mut services,
+                subsystems: &mut subsystems,
                 render_state: cc.wgpu_render_state.as_ref(),
             };
             active_module.on_activate(&mut ctx);
         }
 
+        // Start persistent Python worker & verify protocol handshake on launch.
+        events.publish(AppEvent::PythonEngineStatusRequested);
+
         Ok(Self {
             state,
             events,
             tasks,
-            services,
+            subsystems,
             registry,
             nav_items,
         })
     }
 
-    fn process_events(&mut self, render_state: Option<&eframe::egui_wgpu::RenderState>) {
-        // Bounded iterations prevent infinite event cascades if a module emits on_event.
+    fn poll_python_worker(&mut self, egui_ctx: &egui::Context) {
+        let outputs = self.subsystems.vision.poll_outputs();
+        for output in outputs {
+            match output {
+                WorkerOutput::Response(resp) => self.handle_worker_response(resp, egui_ctx),
+                WorkerOutput::Exited(reason) => {
+                    tracing::warn!(reason = %reason, "Python worker exited");
+                    if self.state.camera_status.is_connected() {
+                        self.subsystems.camera.stop_stream();
+                        self.state.camera_status =
+                            CameraConnectionStatus::Error("Camera worker stopped".to_string());
+                    }
+                    self.events.publish(AppEvent::PythonEngineFailed(reason));
+                }
+            }
+        }
+    }
+
+    fn handle_worker_response(&mut self, resp: EngineResponse, egui_ctx: &egui::Context) {
+        if !resp.ok {
+            let code = resp
+                .error
+                .as_ref()
+                .map(|e| e.code.as_str())
+                .unwrap_or("WORKER_ERROR");
+            let msg = resp
+                .error
+                .as_ref()
+                .map(|e| e.message.clone())
+                .unwrap_or_else(|| "Unknown Python engine error".to_string());
+
+            match resp.event.as_str() {
+                "camera_disconnected" => {
+                    self.subsystems.camera.stop_stream();
+                    self.subsystems.camera.last_error = Some(msg.clone());
+                    self.subsystems.scanning.auto_capture_running = false;
+                    self.subsystems.scanning.next_auto_capture_at = None;
+                    self.state.camera_status = CameraConnectionStatus::Error(msg.clone());
+                    self.events.publish(AppEvent::CameraDisconnected(msg.clone()));
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Error,
+                        message: msg,
+                    });
+                }
+                _ if code == "CAMERA_START_FAILED" || code == "CAMERA_SETTINGS_FAILED" => {
+                    self.subsystems.camera.stop_stream();
+                    self.subsystems.camera.last_error = Some(msg.clone());
+                    self.state.camera_status = CameraConnectionStatus::Error(msg.clone());
+                    self.state.push_log("ERROR", "Camera", &msg);
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Error,
+                        message: msg,
+                    });
+                }
+                _ if code.starts_with("SCAN_") => {
+                    self.subsystems.scanning.capture_in_flight = false;
+                    self.subsystems.scanning.auto_capture_running = false;
+                    self.subsystems.scanning.next_auto_capture_at = None;
+                    if matches!(self.subsystems.scanning.status, ScanSessionStatus::Starting) {
+                        self.subsystems.scanning.status = ScanSessionStatus::Idle;
+                    }
+                    self.subsystems.scanning.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Scanner", &msg);
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Error,
+                        message: msg,
+                    });
+                }
+                _ if code == "TARGET_LOCK_FAILED" => {
+                    self.state.push_log("WARN", "TargetLock", &msg);
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Warning,
+                        message: msg,
+                    });
+                }
+                _ if code == "RECONSTRUCTION_FAILED" || code == "RECONSTRUCTION_CANCELLED" => {
+                    self.subsystems.reconstruction.state =
+                        ReconstructionRunState::Failed(msg.clone());
+                    self.state.current_operation = "Idle".to_string();
+                    self.state.operation_progress = OperationProgress::Idle;
+                    let level = if code == "RECONSTRUCTION_CANCELLED" {
+                        NotificationLevel::Warning
+                    } else {
+                        NotificationLevel::Error
+                    };
+                    self.state.push_log(
+                        if code == "RECONSTRUCTION_CANCELLED" {
+                            "WARN"
+                        } else {
+                            "ERROR"
+                        },
+                        "Reconstruction",
+                        &msg,
+                    );
+                    self.events.publish(AppEvent::Notification { level, message: msg });
+                }
+                _ => {
+                    self.state.push_log("ERROR", "PythonEngine", &msg);
+                    self.events.publish(AppEvent::PythonEngineFailed(msg));
+                }
+            }
+            return;
+        }
+
+        match resp.event.as_str() {
+            "engine_initialized" => {
+                let python_version = resp
+                    .payload
+                    .get("python_version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("unknown")
+                    .to_string();
+                let protocol_version = resp.protocol_version;
+                self.events.publish(AppEvent::PythonEngineReady {
+                    python_version,
+                    protocol_version,
+                });
+                // Automatically enumerate connected cameras once the worker is ready.
+                self.events.publish(AppEvent::DetectCamerasRequested);
+            }
+            "cameras_detected" => {
+                let cameras: Vec<CameraDeviceInfo> = resp
+                    .payload
+                    .get("cameras")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let count = cameras.len();
+                self.subsystems.camera.set_devices(cameras.clone());
+                self.state
+                    .push_log("INFO", "Camera", format!("Detected {count} camera device(s)"));
+                self.events.publish(AppEvent::CamerasDetected(cameras));
+            }
+            "camera_started" => {
+                let device_id = resp
+                    .payload
+                    .get("device_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let host = resp
+                    .payload
+                    .get("stream_host")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("127.0.0.1")
+                    .to_string();
+                let port = resp
+                    .payload
+                    .get("stream_port")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u16;
+                let width = resp
+                    .payload
+                    .get("actual_width")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let height = resp
+                    .payload
+                    .get("actual_height")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32;
+                let fps = resp
+                    .payload
+                    .get("actual_fps")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(30) as u32;
+                let controls: CameraControls = resp
+                    .payload
+                    .get("controls")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+
+                let device_name = self
+                    .subsystems
+                    .camera
+                    .devices()
+                    .iter()
+                    .find(|d| d.device_id == device_id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| device_id.clone());
+
+                // start_stream() resets stream metadata, so it must run before the fields are set.
+                self.subsystems
+                    .camera
+                    .start_stream(&host, port, Some(egui_ctx.clone()));
+                self.subsystems.camera.last_error = None;
+                self.subsystems.camera.actual_resolution = Some((width, height));
+                self.subsystems.camera.actual_fps = Some(fps);
+                self.subsystems.camera.active_device_name = Some(device_name.clone());
+                self.subsystems.camera.controls = controls;
+
+                self.state.camera_status = CameraConnectionStatus::Connected {
+                    device_name: device_name.clone(),
+                };
+                self.state.push_log(
+                    "INFO",
+                    "Camera",
+                    format!("Streaming '{device_name}' at {width}x{height} @ {fps} FPS"),
+                );
+                self.events.publish(AppEvent::CameraStarted {
+                    device_id,
+                    width,
+                    height,
+                    fps,
+                });
+            }
+            "camera_settings_updated" => {
+                if let Some(controls) = resp
+                    .payload
+                    .get("controls")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                {
+                    self.subsystems.camera.controls = controls;
+                    self.state
+                        .push_log("INFO", "Camera", "Updated live camera sensor controls");
+                }
+            }
+            "camera_stopped" => {
+                self.subsystems.camera.stop_stream();
+                self.subsystems.scanning.auto_capture_running = false;
+                self.subsystems.scanning.next_auto_capture_at = None;
+                self.state.camera_status = CameraConnectionStatus::Disconnected;
+                self.state.push_log("INFO", "Camera", "Camera stream stopped");
+                self.events.publish(AppEvent::CameraStopped);
+            }
+            "target_locked" | "target_updated" | "target_cleared" => {
+                let enabled = self.subsystems.camera.target_lock.enabled;
+                let value = serde_json::Value::Object(resp.payload.into_iter().collect());
+                if let Ok(mut parsed) = serde_json::from_value::<TargetLockState>(value) {
+                    parsed.enabled = enabled;
+                    if resp.event == "target_locked" {
+                        self.state
+                            .push_log("INFO", "TargetLock", "Locked onto target object");
+                    } else if resp.event == "target_cleared" {
+                        self.state.push_log("INFO", "TargetLock", "Target unlocked");
+                    }
+                    self.subsystems.camera.target_lock = parsed.clone();
+                    self.events.publish(AppEvent::TargetLockUpdated(parsed));
+                }
+            }
+            "polyhedron_detected" => {
+                let enabled = self.subsystems.camera.polyhedron.enabled;
+                let prev_expected = self.subsystems.camera.polyhedron.expected_lateral_faces;
+                let value = serde_json::Value::Object(resp.payload.into_iter().collect());
+                if let Ok(mut parsed) = serde_json::from_value::<PolyhedronLiveState>(value) {
+                    parsed.enabled = enabled;
+                    if parsed.expected_lateral_faces == 0 {
+                        parsed.expected_lateral_faces = prev_expected;
+                    }
+                    self.subsystems.camera.polyhedron = parsed;
+                }
+            }
+            "scan_session_started" => {
+                let scan_id = resp
+                    .payload
+                    .get("scan_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("scan_001")
+                    .to_string();
+                let session_dir = resp
+                    .payload
+                    .get("session_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                self.subsystems.scanning.status = ScanSessionStatus::Active;
+                self.subsystems.scanning.active_scan_id = Some(scan_id.clone());
+                self.subsystems.scanning.active_session_dir = Some(PathBuf::from(&session_dir));
+                self.subsystems.scanning.frames.clear();
+                self.subsystems.scanning.last_error = None;
+                self.subsystems.scanning.capture_in_flight = false;
+                self.subsystems.scanning.last_capture_at = None;
+                self.subsystems.camera.polyhedron.reset_detection();
+                if self.subsystems.scanning.selected_mode == crate::subsystems::scanning::ScanMode::AutoInterval {
+                    self.subsystems.scanning.auto_capture_running = true;
+                    self.subsystems.scanning.next_auto_capture_at = Some(
+                        Instant::now()
+                            + Duration::from_secs_f32(
+                                self.subsystems.scanning.interval_seconds.max(0.5),
+                            ),
+                    );
+                }
+                self.state.push_log(
+                    "INFO",
+                    "Scanner",
+                    format!("Started scan session '{scan_id}' in {session_dir}"),
+                );
+                self.events.publish(AppEvent::ScanSessionStarted {
+                    scan_id,
+                    session_dir,
+                });
+            }
+            "frame_captured" => {
+                self.subsystems.scanning.capture_in_flight = false;
+                let value = serde_json::Value::Object(resp.payload.into_iter().collect());
+                if let Ok(frame) = serde_json::from_value::<CapturedFrameInfo>(value) {
+                    let count = self.subsystems.scanning.frames.len() + 1;
+                    let note = if frame.warnings.is_empty() {
+                        format!("Captured {} (sharpness {:.1})", frame.filename, frame.blur_score)
+                    } else {
+                        format!("Captured {} ({})", frame.filename, frame.warnings.join("; "))
+                    };
+                    let lvl = if frame.quality_grade == "good" {
+                        "INFO"
+                    } else {
+                        "WARN"
+                    };
+                    self.state.push_log(lvl, "Scanner", note);
+                    self.subsystems.scanning.frames.push(frame.clone());
+                    self.subsystems.scanning.last_capture_at = Some(Instant::now());
+                    self.state.current_project.dirty = true;
+                    if self.subsystems.scanning.auto_capture_running {
+                        let wait = Duration::from_secs_f32(
+                            self.subsystems.scanning.interval_seconds.max(0.5),
+                        );
+                        self.subsystems.scanning.next_auto_capture_at = Some(Instant::now() + wait);
+                    }
+                    let target = self.subsystems.scanning.target_frames.max(1);
+                    self.state.current_operation =
+                        format!("Scanning ({count}/{target} frames)");
+                    self.state.operation_progress =
+                        OperationProgress::Determinate((count as f32 / target as f32).min(1.0));
+                    self.events.publish(AppEvent::ScanFrameCaptured(frame));
+                }
+            }
+            "frame_deleted" => {
+                if let Some(frame_id) = resp.payload.get("frame_id").and_then(|v| v.as_str()) {
+                    let id = frame_id.to_string();
+                    self.subsystems.scanning.frames.retain(|f| f.frame_id != id);
+                    self.state
+                        .push_log("INFO", "Scanner", format!("Deleted captured frame '{id}'"));
+                    self.events.publish(AppEvent::ScanFrameDeleted { frame_id: id });
+                }
+            }
+            "scan_session_finished" => {
+                let scan_id = resp
+                    .payload
+                    .get("scan_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("scan")
+                    .to_string();
+                let session_dir = resp
+                    .payload
+                    .get("session_dir")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let frame_count = resp
+                    .payload
+                    .get("frame_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let good_frame_count = resp
+                    .payload
+                    .get("good_frame_count")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as usize;
+                let ready = resp
+                    .payload
+                    .get("ready_for_reconstruction")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                self.subsystems.scanning.auto_capture_running = false;
+                self.subsystems.scanning.next_auto_capture_at = None;
+                self.subsystems.scanning.capture_in_flight = false;
+                self.subsystems.scanning.status = ScanSessionStatus::Completed {
+                    scan_id: scan_id.clone(),
+                    session_dir: session_dir.clone(),
+                    frame_count,
+                    good_frame_count,
+                    ready_for_reconstruction: ready,
+                };
+                self.state.current_project.scan_count += 1;
+                self.state.current_operation = "Idle".to_string();
+                self.state.operation_progress = OperationProgress::Idle;
+                self.state.push_log(
+                    "INFO",
+                    "Scanner",
+                    format!("Saved scan '{scan_id}' ({frame_count} frames) to {session_dir}"),
+                );
+                self.events.publish(AppEvent::Notification {
+                    level: NotificationLevel::Success,
+                    message: format!("Scan '{scan_id}' saved ({frame_count} frames) in {session_dir}"),
+                });
+                self.subsystems
+                    .reconstruction
+                    .refresh_saved_scans(std::path::Path::new(&self.state.config.paths.scans_dir));
+                self.events.publish(AppEvent::ScanSessionFinished {
+                    scan_id,
+                    frame_count,
+                });
+            }
+            "scan_session_cancelled" => {
+                self.subsystems.scanning.reset_to_idle();
+                self.state.current_operation = "Idle".to_string();
+                self.state.operation_progress = OperationProgress::Idle;
+                self.state.push_log(
+                    "INFO",
+                    "Scanner",
+                    "Scan session cancelled (any captured images were preserved on disk)",
+                );
+                self.events.publish(AppEvent::ScanSessionCancelled);
+            }
+            "reconstruction_started" => {
+                let scan_id = resp
+                    .payload
+                    .get("scan_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("scan")
+                    .to_string();
+                self.subsystems.reconstruction.state = ReconstructionRunState::Running {
+                    scan_id: scan_id.clone(),
+                    stage_index: 1,
+                    stage_name: "Starting".to_string(),
+                    message: "Initializing COLMAP + Open3D pipeline...".to_string(),
+                    progress: None,
+                    registered_images: None,
+                    total_images: None,
+                };
+                self.state.current_operation = format!("Reconstructing {scan_id}...");
+                self.state.operation_progress = OperationProgress::Indeterminate;
+                self.state.push_log(
+                    "INFO",
+                    "Reconstruction",
+                    format!("Started 3D reconstruction for '{scan_id}'"),
+                );
+            }
+            "reconstruction_progress" => {
+                let stage_index = resp
+                    .payload
+                    .get("stage_index")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(1) as usize;
+                let stage_name = resp
+                    .payload
+                    .get("stage_name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Processing")
+                    .to_string();
+                let message = resp
+                    .payload
+                    .get("message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let progress = resp
+                    .payload
+                    .get("progress")
+                    .and_then(|v| v.as_f64())
+                    .map(|p| p as f32);
+                let registered_images = resp
+                    .payload
+                    .get("registered_images")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+                let total_images = resp
+                    .payload
+                    .get("total_images")
+                    .and_then(|v| v.as_u64())
+                    .map(|n| n as usize);
+
+                let scan_id = match &self.subsystems.reconstruction.state {
+                    ReconstructionRunState::Running { scan_id, .. } => scan_id.clone(),
+                    _ => "scan".to_string(),
+                };
+                self.state.current_operation = format!("Reconstructing: {stage_name}");
+                self.state.operation_progress = match progress {
+                    Some(p) => OperationProgress::Determinate(p),
+                    None => OperationProgress::Indeterminate,
+                };
+                self.subsystems.reconstruction.state = ReconstructionRunState::Running {
+                    scan_id,
+                    stage_index,
+                    stage_name,
+                    message,
+                    progress,
+                    registered_images,
+                    total_images,
+                };
+            }
+            "reconstruction_completed" => {
+                let value = serde_json::Value::Object(resp.payload.into_iter().collect());
+                if let Ok(report) = serde_json::from_value::<ReconstructionReport>(value) {
+                    let scan_id = report.scan_id.clone();
+                    self.subsystems.reconstruction.last_report = Some(report.clone());
+                    self.subsystems.reconstruction.state =
+                        ReconstructionRunState::Completed(report.clone());
+                    self.subsystems.reconstruction.refresh_saved_scans(
+                        std::path::Path::new(&self.state.config.paths.scans_dir),
+                    );
+                    self.state.current_operation = "Idle".to_string();
+                    self.state.operation_progress = OperationProgress::Idle;
+
+                    let pc_path = report.point_cloud_path.as_deref().map(std::path::Path::new);
+                    let mesh_path = report.mesh_path.as_deref().map(std::path::Path::new);
+                    match self
+                        .subsystems
+                        .rendering
+                        .load_model_files(scan_id.clone(), pc_path, mesh_path)
+                    {
+                        Ok(_) => {
+                            self.state.current_project.loaded_model = Some(scan_id.clone());
+                        }
+                        Err(err) => {
+                            self.subsystems.rendering.last_error = Some(err.user_message());
+                        }
+                    }
+
+                    let summary = format!(
+                        "Reconstructed '{scan_id}': {} pts, {} tris ({}/{} views registered, {:.1}s)",
+                        report.point_count,
+                        report.triangle_count,
+                        report.registered_images,
+                        report.total_images,
+                        report.elapsed_seconds
+                    );
+                    self.state.push_log("INFO", "Reconstruction", &summary);
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Success,
+                        message: summary,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn process_events(
+        &mut self,
+        egui_ctx: &egui::Context,
+        render_state: Option<&eframe::egui_wgpu::RenderState>,
+    ) {
         for _ in 0..8 {
             let batch = self.events.drain();
             if batch.is_empty() {
@@ -86,12 +637,12 @@ impl ScannerStudioApp {
             }
 
             for event in batch {
-                self.handle_shell_event(&event, render_state);
+                self.handle_shell_event(&event, egui_ctx, render_state);
                 let mut ctx = ModuleContext {
                     state: &mut self.state,
                     events: &mut self.events,
                     tasks: &mut self.tasks,
-                    services: &mut self.services,
+                    subsystems: &mut self.subsystems,
                     render_state,
                 };
                 self.registry.dispatch_event(&event, &mut ctx);
@@ -102,8 +653,11 @@ impl ScannerStudioApp {
     fn handle_shell_event(
         &mut self,
         event: &AppEvent,
+        egui_ctx: &egui::Context,
         render_state: Option<&eframe::egui_wgpu::RenderState>,
     ) {
+        update_python_status(&mut self.state.python_status, event);
+
         match event {
             AppEvent::NavigateToModule(target) => {
                 if self.registry.contains(target) {
@@ -116,63 +670,359 @@ impl ScannerStudioApp {
                             state: &mut self.state,
                             events: &mut self.events,
                             tasks: &mut self.tasks,
-                            services: &mut self.services,
+                            subsystems: &mut self.subsystems,
                             render_state,
                         };
                         module.on_activate(&mut ctx);
                     }
                 } else {
                     let err = AppError::ModuleNotFound(target.clone());
+                    let msg = err.user_message();
                     tracing::error!(error = %err, "Navigation failed");
-                    self.state.banner = Some((NotificationLevel::Error, err.user_message()));
+                    self.state.push_log("ERROR", "Navigation", &msg);
+                    self.state.banner = Some((NotificationLevel::Error, msg));
                 }
             }
-            AppEvent::ScanStarted { scan_id } => {
-                tracing::info!(scan_id = %scan_id, "Scan started");
+            AppEvent::ThemeChanged(mode) => {
+                self.state.theme = *mode;
+                self.state.config.app.theme = mode.as_str().to_string();
+                ui::theme::apply_theme(egui_ctx, *mode);
             }
-            AppEvent::ScanCompleted { scan_id } => {
-                tracing::info!(scan_id = %scan_id, "Scan completed");
-            }
-            AppEvent::ScanFailed { scan_id, error } => {
-                tracing::error!(scan_id = %scan_id, error = %error, "Scan failed");
+            AppEvent::SaveCurrentProjectRequested => {
+                self.state.push_log(
+                    "INFO",
+                    "Project",
+                    "Save requested (full 3DScannerProject persistence is scheduled for Milestone 6)",
+                );
                 self.state.banner = Some((
-                    NotificationLevel::Error,
-                    format!("Scan '{scan_id}' failed: {error}"),
+                    NotificationLevel::Info,
+                    "Project persistence (project.json + scan archive) is implemented in Milestone 6."
+                        .to_string(),
                 ));
             }
-            AppEvent::SlicePositionChanged { position_mm } => {
-                tracing::debug!(position_mm, "Slice plane position updated");
+            AppEvent::PythonEngineStatusRequested => {
+                let rt = self.tasks.runtime_handle();
+                match self.subsystems.vision.start_worker(
+                    &self.state.config.python,
+                    &rt,
+                    Some(egui_ctx.clone()),
+                ) {
+                    Ok(()) => {
+                        self.state
+                            .push_log("INFO", "PythonEngine", "Started persistent Python worker");
+                    }
+                    Err(err) => {
+                        let msg = err.user_message();
+                        tracing::warn!(error = %err, "Python worker failed to start");
+                        self.state.push_log("ERROR", "PythonEngine", &msg);
+                        self.events.publish(AppEvent::PythonEngineFailed(msg));
+                    }
+                }
             }
-            AppEvent::PointCloudLoaded { name, point_count } => {
-                self.state.current_project.loaded_point_cloud = Some(name.clone());
-                self.state.current_project.point_count = Some(*point_count);
-            }
-            AppEvent::MeshGenerated {
-                name,
-                triangle_count,
+            AppEvent::PythonEngineReady {
+                python_version,
+                protocol_version,
             } => {
-                self.state.current_project.loaded_mesh = Some(name.clone());
-                self.state.current_project.triangle_count = Some(*triangle_count);
+                let msg = format!("Python {python_version} ready (protocol v{protocol_version})");
+                tracing::info!(%python_version, %protocol_version, "Python engine verified");
+                self.state.push_log("INFO", "PythonEngine", msg);
+            }
+            AppEvent::PythonEngineFailed(err) => {
+                tracing::error!(error = %err, "Python engine check failed");
+                self.state.push_log("ERROR", "PythonEngine", err);
+            }
+            AppEvent::DetectCamerasRequested => {
+                if !self.subsystems.vision.is_worker_running() {
+                    self.events.publish(AppEvent::PythonEngineStatusRequested);
+                } else if let Err(err) = self
+                    .subsystems
+                    .vision
+                    .send_command("detect_cameras", serde_json::json!({}))
+                {
+                    let msg = err.user_message();
+                    self.subsystems.camera.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Camera", &msg);
+                }
+            }
+            AppEvent::StartCameraRequested {
+                device_id,
+                width,
+                height,
+                fps,
+            } => {
+                let label = self
+                    .subsystems
+                    .camera
+                    .devices()
+                    .iter()
+                    .find(|d| &d.device_id == device_id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_else(|| device_id.clone());
+                self.state.camera_status = CameraConnectionStatus::Connecting {
+                    device_name: label,
+                };
+                self.subsystems.camera.last_error = None;
+
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "start_camera",
+                    serde_json::json!({
+                        "device_id": device_id,
+                        "width": width,
+                        "height": height,
+                        "fps": fps,
+                    }),
+                ) {
+                    let msg = err.user_message();
+                    self.state.camera_status = CameraConnectionStatus::Error(msg.clone());
+                    self.subsystems.camera.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Camera", &msg);
+                }
+            }
+            AppEvent::StopCameraRequested => {
+                self.subsystems.camera.stop_stream();
+                self.state.camera_status = CameraConnectionStatus::Disconnected;
+                if self.subsystems.vision.is_worker_running() {
+                    let _ = self
+                        .subsystems
+                        .vision
+                        .send_command("stop_camera", serde_json::json!({}));
+                }
+            }
+            AppEvent::UpdateCameraControlsRequested {
+                brightness,
+                contrast,
+                exposure,
+            } => {
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "update_camera_settings",
+                    serde_json::json!({
+                        "brightness": brightness,
+                        "contrast": contrast,
+                        "exposure": exposure,
+                    }),
+                ) {
+                    self.state.push_log("ERROR", "Camera", err.user_message());
+                }
+            }
+            AppEvent::LockTargetPointRequested { x, y } => {
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "lock_target_point",
+                    serde_json::json!({ "x": x, "y": y }),
+                ) {
+                    self.state.push_log("ERROR", "TargetLock", err.user_message());
+                }
+            }
+            AppEvent::LockTargetBoxRequested { x, y, w, h } => {
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "lock_target_box",
+                    serde_json::json!({ "x": x, "y": y, "w": w, "h": h }),
+                ) {
+                    self.state.push_log("ERROR", "TargetLock", err.user_message());
+                }
+            }
+            AppEvent::ClearTargetRequested => {
+                self.subsystems.camera.target_lock.locked = false;
+                self.subsystems.camera.target_lock.bbox = None;
+                self.subsystems.camera.target_lock.status = "unlocked".to_string();
+                if self.subsystems.vision.is_worker_running() {
+                    let _ = self
+                        .subsystems
+                        .vision
+                        .send_command("clear_target", serde_json::json!({}));
+                }
+            }
+            AppEvent::SetPolyhedronRecognitionRequested {
+                enabled,
+                expected_lateral_faces,
+            } => {
+                self.subsystems.camera.polyhedron.enabled = *enabled;
+                if let Some(count) = expected_lateral_faces {
+                    self.subsystems.camera.polyhedron.expected_lateral_faces = (*count).clamp(3, 12);
+                    self.subsystems.camera.polyhedron.reset_detection();
+                } else if !*enabled {
+                    self.subsystems.camera.polyhedron.reset_detection();
+                }
+                if self.subsystems.vision.is_worker_running() {
+                    let _ = self.subsystems.vision.send_command(
+                        "set_polyhedron_recognition",
+                        serde_json::json!({
+                            "enabled": enabled,
+                            "expected_lateral_faces": self.subsystems.camera.polyhedron.expected_lateral_faces,
+                        }),
+                    );
+                }
+            }
+            AppEvent::StartScanSessionRequested => {
+                if !self.state.camera_status.is_connected() {
+                    let msg = "Connect and start a camera in Camera Studio before scanning.";
+                    self.subsystems.scanning.last_error = Some(msg.to_string());
+                    self.state.push_log("WARN", "Scanner", msg);
+                    return;
+                }
+                let scans_root = PathBuf::from(&self.state.config.paths.scans_dir);
+                let _ = std::fs::create_dir_all(&scans_root);
+                let scan_id = ScanningSubsystem::next_scan_id(&scans_root);
+                let session_dir = scans_root.join(&scan_id);
+
+                self.subsystems.scanning.status = ScanSessionStatus::Starting;
+                self.subsystems.scanning.last_error = None;
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "start_capture_session",
+                    serde_json::json!({
+                        "scan_id": scan_id,
+                        "session_dir": session_dir.display().to_string(),
+                        "mode": self.subsystems.scanning.selected_mode.protocol_name(),
+                        "blur_threshold": self.subsystems.scanning.blur_threshold,
+                    }),
+                ) {
+                    let msg = err.user_message();
+                    self.subsystems.scanning.status = ScanSessionStatus::Idle;
+                    self.subsystems.scanning.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Scanner", &msg);
+                }
+            }
+            AppEvent::CaptureFrameRequested => {
+                if !self.subsystems.scanning.is_active() || self.subsystems.scanning.capture_in_flight {
+                    return;
+                }
+                self.subsystems.scanning.capture_in_flight = true;
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "capture_frame",
+                    serde_json::json!({
+                        "blur_threshold": self.subsystems.scanning.blur_threshold,
+                    }),
+                ) {
+                    self.subsystems.scanning.capture_in_flight = false;
+                    let msg = err.user_message();
+                    self.subsystems.scanning.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Scanner", &msg);
+                }
+            }
+            AppEvent::DeleteCapturedFrameRequested { frame_id } => {
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "delete_captured_frame",
+                    serde_json::json!({ "frame_id": frame_id }),
+                ) {
+                    self.state.push_log("ERROR", "Scanner", err.user_message());
+                }
+            }
+            AppEvent::FinishScanSessionRequested => {
+                self.subsystems.scanning.auto_capture_running = false;
+                self.subsystems.scanning.next_auto_capture_at = None;
+                if let Err(err) = self
+                    .subsystems
+                    .vision
+                    .send_command("finish_capture_session", serde_json::json!({}))
+                {
+                    self.state.push_log("ERROR", "Scanner", err.user_message());
+                }
+            }
+            AppEvent::CancelScanSessionRequested => {
+                self.subsystems.scanning.auto_capture_running = false;
+                self.subsystems.scanning.next_auto_capture_at = None;
+                if self.subsystems.vision.is_worker_running() {
+                    let _ = self
+                        .subsystems
+                        .vision
+                        .send_command("cancel_capture_session", serde_json::json!({}));
+                } else {
+                    self.subsystems.scanning.reset_to_idle();
+                }
+            }
+            AppEvent::ConfirmActionExecuted(ConfirmAction::CancelScanSession) => {
+                self.events.publish(AppEvent::CancelScanSessionRequested);
+            }
+            AppEvent::StartReconstructionRequested { scan_dir } => {
+                if self.subsystems.reconstruction.is_running() {
+                    return;
+                }
+                let mesh_method = self.subsystems.reconstruction.mesh_method.protocol_name();
+                let use_masks = self.subsystems.reconstruction.use_target_masks;
+                let pipeline = self.subsystems.reconstruction.pipeline.protocol_name();
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "start_reconstruction",
+                    serde_json::json!({
+                        "scan_dir": scan_dir,
+                        "mesh_method": mesh_method,
+                        "use_target_masks": use_masks,
+                        "pipeline": pipeline,
+                    }),
+                ) {
+                    let msg = err.user_message();
+                    self.subsystems.reconstruction.state =
+                        ReconstructionRunState::Failed(msg.clone());
+                    self.state.push_log("ERROR", "Reconstruction", &msg);
+                }
+            }
+            AppEvent::CancelReconstructionRequested => {
+                if self.subsystems.vision.is_worker_running() {
+                    let _ = self
+                        .subsystems
+                        .vision
+                        .send_command("cancel_task", serde_json::json!({}));
+                }
+            }
+            AppEvent::LoadScanModelRequested { scan_id } => {
+                self.subsystems
+                    .reconstruction
+                    .refresh_saved_scans(std::path::Path::new(&self.state.config.paths.scans_dir));
+                let found = self
+                    .subsystems
+                    .reconstruction
+                    .saved_scans
+                    .iter()
+                    .find(|s| s.scan_id == *scan_id)
+                    .cloned();
+                if let Some(scan) = found {
+                    // Load report.json if present for inspector stats/warnings.
+                    let report_path = scan.scan_dir.join("reconstruction").join("report.json");
+                    if let Ok(raw) = std::fs::read_to_string(&report_path) {
+                        if let Ok(rep) = serde_json::from_str::<ReconstructionReport>(&raw) {
+                            self.subsystems.reconstruction.last_report = Some(rep);
+                        }
+                    }
+                    match self.subsystems.rendering.load_model_files(
+                        scan.scan_id.clone(),
+                        scan.point_cloud_path.as_deref(),
+                        scan.mesh_path.as_deref(),
+                    ) {
+                        Ok(_) => {
+                            self.state.current_project.loaded_model = Some(scan.scan_id.clone());
+                            self.state.push_log(
+                                "INFO",
+                                "3DViewer",
+                                format!("Loaded 3D model for '{}'", scan.scan_id),
+                            );
+                        }
+                        Err(err) => {
+                            let msg = err.user_message();
+                            self.subsystems.rendering.last_error = Some(msg.clone());
+                            self.state.push_log("ERROR", "3DViewer", &msg);
+                        }
+                    }
+                }
             }
             AppEvent::TaskStarted { task_id, label } => {
                 tracing::info!(task_id, label = %label, "Background task started");
-            }
-            AppEvent::TaskProgress {
-                task_id,
-                progress,
-                message,
-            } => {
-                tracing::trace!(task_id, progress, message = %message, "Background task progress");
+                self.state
+                    .push_log("INFO", "TaskManager", format!("Started #{task_id}: {label}"));
             }
             AppEvent::TaskCompleted { task_id, message } => {
                 tracing::info!(task_id, message = %message, "Background task completed");
+                self.state
+                    .push_log("INFO", "TaskManager", format!("Completed #{task_id}: {message}"));
             }
             AppEvent::TaskFailed { task_id, error } => {
-                tracing::warn!(task_id, error = %error, "Background task did not succeed");
-                self.state.banner = Some((
-                    NotificationLevel::Warning,
-                    format!("Task #{task_id}: {error}"),
-                ));
+                tracing::warn!(task_id, error = %error, "Background task failed");
+                self.state
+                    .push_log("WARN", "TaskManager", format!("Task #{task_id}: {error}"));
+            }
+            AppEvent::LogMessage {
+                level,
+                source,
+                message,
+            } => {
+                self.state.push_log(level, source, message);
             }
             AppEvent::Notification { level, message } => {
                 self.state.banner = Some((*level, message.clone()));
@@ -187,31 +1037,91 @@ impl eframe::App for ScannerStudioApp {
         let render_state = frame.wgpu_render_state();
 
         self.tasks.poll(&mut self.events, &mut self.state);
-        self.services
-            .hardware
-            .poll_serial(&mut self.events, &mut self.state);
-        self.process_events(render_state);
+        self.poll_python_worker(ctx);
+
+        // Drive automatic interval capture timer without blocking the UI thread.
+        // If Target Lock is active and a locked object temporarily leaves frame, wait before capturing.
+        let target_ok_for_auto = !(self.subsystems.camera.target_lock.enabled
+            && self.subsystems.camera.target_lock.locked
+            && self.subsystems.camera.target_lock.status == "lost");
+
+        if self.subsystems.scanning.is_active()
+            && self.subsystems.scanning.auto_capture_running
+            && !self.subsystems.scanning.capture_in_flight
+            && self.state.camera_status.is_connected()
+            && target_ok_for_auto
+        {
+            if self.subsystems.camera.polyhedron.enabled
+                && self.subsystems.camera.polyhedron.cycle_completed
+            {
+                let seen = self.subsystems.camera.polyhedron.seen_face_count;
+                self.subsystems.scanning.auto_capture_running = false;
+                self.subsystems.scanning.next_auto_capture_at = None;
+                self.events.publish(AppEvent::Notification {
+                    level: NotificationLevel::Success,
+                    message: format!(
+                        "360° horizontal rotation complete — all {seen} lateral faces captured! Click 'Finish & Save Dataset'."
+                    ),
+                });
+            } else {
+                let now = Instant::now();
+                let interval_due = self
+                    .subsystems
+                    .scanning
+                    .next_auto_capture_at
+                    .map(|t| now >= t)
+                    .unwrap_or(true);
+                let cooldown_ok = self
+                    .subsystems
+                    .scanning
+                    .last_capture_at
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(650))
+                    .unwrap_or(true);
+                let rotation_due = self.subsystems.camera.polyhedron.enabled
+                    && self.subsystems.camera.polyhedron.detected
+                    && self.subsystems.camera.polyhedron.should_auto_capture
+                    && cooldown_ok;
+
+                if interval_due || rotation_due {
+                    self.subsystems.scanning.next_auto_capture_at = None;
+                    self.events.publish(AppEvent::CaptureFrameRequested);
+                }
+            }
+        }
+
+        self.process_events(ctx, render_state);
 
         ui::topbar::render_topbar(ctx, &mut self.state, &mut self.events);
         ui::sidebar::render_sidebar(ctx, &self.state, &self.nav_items, &mut self.events);
-        ui::statusbar::render_statusbar(ctx, &self.state);
+        ui::statusbar::render_statusbar(ctx, &mut self.state, &mut self.events);
 
         {
             let mut module_ctx = ModuleContext {
                 state: &mut self.state,
                 events: &mut self.events,
                 tasks: &mut self.tasks,
-                services: &mut self.services,
+                subsystems: &mut self.subsystems,
                 render_state,
             };
+            ui::inspector::render_inspector(ctx, &mut self.registry, &mut module_ctx);
             ui::workspace::render_workspace(ctx, &mut self.registry, &mut module_ctx);
         }
 
-        // Process navigation or service events emitted during this frame immediately.
-        self.process_events(render_state);
+        ui::components::confirm_dialog::render_confirm_dialog(
+            ctx,
+            &mut self.state,
+            &mut self.events,
+        );
 
-        if self.state.active_task_count > 0 || self.state.hardware_status.is_connected() {
-            ctx.request_repaint_after(Duration::from_millis(80));
+        self.process_events(ctx, render_state);
+
+        if self.state.active_task_count > 0 || self.state.camera_status.is_connected() {
+            ctx.request_repaint_after(Duration::from_millis(40));
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.subsystems.camera.stop_stream();
+        self.subsystems.vision.shutdown();
     }
 }

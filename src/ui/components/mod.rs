@@ -1,4 +1,8 @@
+pub mod camera_view;
+pub mod confirm_dialog;
 pub mod empty_state;
+pub mod error_state;
+pub mod loading_state;
 pub mod panel_header;
 pub mod status_badge;
 pub mod vector_icon;

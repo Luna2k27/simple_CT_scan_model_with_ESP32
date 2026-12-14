@@ -1,9 +1,8 @@
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
 
-use crate::core::app_state::{AppState, SystemStatus};
+use crate::core::app_state::{AppState, OperationProgress, SystemStatus};
 use crate::core::events::{AppEvent, EventBus};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,32 +17,37 @@ pub enum TaskState {
 pub struct TaskInfo {
     pub id: u64,
     pub label: String,
-    pub progress: f32,
+    /// `None` represents indeterminate progress; `Some(0.0..=1.0)` represents measured progress.
+    pub progress: Option<f32>,
     pub state: TaskState,
     pub message: String,
 }
 
+#[allow(dead_code)]
 enum TaskUpdate {
     Progress {
         id: u64,
-        progress: f32,
+        progress: Option<f32>,
         message: String,
     },
     Completed {
         id: u64,
         message: String,
+        event: Option<AppEvent>,
     },
     Failed {
         id: u64,
         error: String,
+        event: Option<AppEvent>,
     },
     Cancelled {
         id: u64,
     },
 }
 
-/// Handle passed to background tasks so they can report progress and check cancellation.
+/// Handle passed to background tasks for reporting progress and optional domain completion events.
 #[derive(Clone)]
+#[allow(dead_code)]
 pub struct TaskReporter {
     id: u64,
     tx: mpsc::Sender<TaskUpdate>,
@@ -52,8 +56,9 @@ pub struct TaskReporter {
 }
 
 impl TaskReporter {
-    pub fn report_progress(&self, progress: f32, message: impl Into<String>) {
-        let clamped = progress.clamp(0.0, 1.0);
+    #[allow(dead_code)]
+    pub fn report_progress(&self, progress: Option<f32>, message: impl Into<String>) {
+        let clamped = progress.map(|p| p.clamp(0.0, 1.0));
         let _ = self.tx.send(TaskUpdate::Progress {
             id: self.id,
             progress: clamped,
@@ -64,12 +69,26 @@ impl TaskReporter {
         }
     }
 
+    #[allow(dead_code)]
     pub fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 }
 
+#[allow(dead_code)]
+pub struct TaskOutcome {
+    pub message: String,
+    pub follow_up_event: Option<AppEvent>,
+}
+
+#[allow(dead_code)]
+pub struct TaskFailure {
+    pub error: String,
+    pub follow_up_event: Option<AppEvent>,
+}
+
 /// Manages non-blocking background jobs on a dedicated Tokio runtime.
+#[allow(dead_code)]
 pub struct TaskManager {
     runtime: tokio::runtime::Runtime,
     tx: mpsc::Sender<TaskUpdate>,
@@ -85,6 +104,7 @@ impl TaskManager {
             .worker_threads(2)
             .thread_name("scanner-studio-worker")
             .enable_time()
+            .enable_io()
             .build()?;
         let (tx, rx) = mpsc::channel();
 
@@ -98,6 +118,11 @@ impl TaskManager {
         })
     }
 
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime.handle().clone()
+    }
+
+    #[allow(dead_code)]
     pub fn spawn_task<F, Fut>(
         &mut self,
         label: impl Into<String>,
@@ -107,7 +132,7 @@ impl TaskManager {
     ) -> u64
     where
         F: FnOnce(TaskReporter) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<String, String>> + Send + 'static,
+        Fut: Future<Output = Result<TaskOutcome, TaskFailure>> + Send + 'static,
     {
         let id = self.next_id;
         self.next_id += 1;
@@ -117,7 +142,7 @@ impl TaskManager {
         self.tasks.push(TaskInfo {
             id,
             label: label.clone(),
-            progress: 0.0,
+            progress: None,
             state: TaskState::Running,
             message: "Starting...".to_string(),
         });
@@ -142,8 +167,16 @@ impl TaskManager {
                 TaskUpdate::Cancelled { id }
             } else {
                 match result {
-                    Ok(message) => TaskUpdate::Completed { id, message },
-                    Err(error) => TaskUpdate::Failed { id, error },
+                    Ok(outcome) => TaskUpdate::Completed {
+                        id,
+                        message: outcome.message,
+                        event: outcome.follow_up_event,
+                    },
+                    Err(failure) => TaskUpdate::Failed {
+                        id,
+                        error: failure.error,
+                        event: failure.follow_up_event,
+                    },
                 }
             };
             let _ = tx.send(update);
@@ -155,43 +188,13 @@ impl TaskManager {
         id
     }
 
-    /// Spawns a simulated background operation to demonstrate non-blocking UI progress.
-    pub fn spawn_simulated_task(
-        &mut self,
-        label: impl Into<String>,
-        duration_ms: u64,
-        simulate_failure: bool,
-        egui_ctx: Option<egui::Context>,
-        event_bus: &mut EventBus,
-    ) -> u64 {
-        let step_count = 20u64;
-        let step_delay = Duration::from_millis((duration_ms / step_count).max(20));
-
-        self.spawn_task(label, egui_ctx, event_bus, move |reporter| async move {
-            for step in 1..=step_count {
-                if reporter.is_cancelled() {
-                    return Err("Cancelled by user".to_string());
-                }
-                let progress = step as f32 / step_count as f32;
-                if simulate_failure && step == 12 {
-                    return Err("Simulated pipeline timeout at step 12/20".to_string());
-                }
-                reporter.report_progress(
-                    progress,
-                    format!("Processing stage {step}/{step_count}"),
-                );
-                tokio::time::sleep(step_delay).await;
-            }
-            Ok("Completed without blocking UI thread".to_string())
-        })
-    }
-
     pub fn cancel_task(&mut self, task_id: u64) {
         if let Some((_, flag)) = self.cancel_flags.iter().find(|(id, _)| *id == task_id) {
             flag.store(true, Ordering::Relaxed);
         }
     }
 
+    #[allow(dead_code)]
     pub fn clear_finished(&mut self) {
         self.tasks.retain(|t| t.state == TaskState::Running);
         self.cancel_flags
@@ -229,9 +232,9 @@ impl TaskManager {
                         message,
                     });
                 }
-                TaskUpdate::Completed { id, message } => {
+                TaskUpdate::Completed { id, message, event } => {
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
-                        task.progress = 1.0;
+                        task.progress = Some(1.0);
                         task.state = TaskState::Completed;
                         task.message = message.clone();
                     }
@@ -240,8 +243,11 @@ impl TaskManager {
                         task_id: id,
                         message,
                     });
+                    if let Some(follow_up) = event {
+                        event_bus.publish(follow_up);
+                    }
                 }
-                TaskUpdate::Failed { id, error } => {
+                TaskUpdate::Failed { id, error, event } => {
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
                         task.state = TaskState::Failed;
                         task.message = error.clone();
@@ -251,6 +257,9 @@ impl TaskManager {
                         task_id: id,
                         error,
                     });
+                    if let Some(follow_up) = event {
+                        event_bus.publish(follow_up);
+                    }
                 }
                 TaskUpdate::Cancelled { id } => {
                     if let Some(task) = self.tasks.iter_mut().find(|t| t.id == id) {
@@ -274,14 +283,17 @@ impl TaskManager {
 
         app_state.active_task_count = running.len();
         if let Some(first) = running.first() {
-            app_state.active_task_label = Some(first.label.clone());
-            app_state.active_task_progress = Some(first.progress);
+            app_state.current_operation = first.label.clone();
+            app_state.operation_progress = match first.progress {
+                Some(p) => OperationProgress::Determinate(p),
+                None => OperationProgress::Indeterminate,
+            };
             if !matches!(app_state.system_status, SystemStatus::Error(_)) {
                 app_state.system_status = SystemStatus::Busy(first.label.clone());
             }
         } else {
-            app_state.active_task_label = None;
-            app_state.active_task_progress = None;
+            app_state.current_operation = "Idle".to_string();
+            app_state.operation_progress = OperationProgress::Idle;
             if matches!(app_state.system_status, SystemStatus::Busy(_)) {
                 app_state.system_status = SystemStatus::Ready;
             }
@@ -293,6 +305,7 @@ impl TaskManager {
 mod tests {
     use super::*;
     use crate::core::config::AppConfig;
+    use std::time::Duration;
 
     #[test]
     fn background_task_completes_without_blocking() {
@@ -300,7 +313,14 @@ mod tests {
         let mut bus = EventBus::new();
         let mut state = AppState::from_config(AppConfig::default(), None);
 
-        let id = manager.spawn_simulated_task("Unit Test Job", 250, false, None, &mut bus);
+        let id = manager.spawn_task("Async Ping", None, &mut bus, |reporter| async move {
+            reporter.report_progress(None, "Running indeterminate step");
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            Ok(TaskOutcome {
+                message: "Done".to_string(),
+                follow_up_event: None,
+            })
+        });
         assert_eq!(manager.active_count(), 1);
 
         let start = std::time::Instant::now();
@@ -309,12 +329,12 @@ mod tests {
             if manager.active_count() == 0 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(20));
+            std::thread::sleep(Duration::from_millis(15));
         }
 
         assert_eq!(manager.active_count(), 0);
         let task = manager.tasks().iter().find(|t| t.id == id).unwrap();
         assert_eq!(task.state, TaskState::Completed);
-        assert!((task.progress - 1.0).abs() < f32::EPSILON);
+        assert_eq!(task.progress, Some(1.0));
     }
 }
