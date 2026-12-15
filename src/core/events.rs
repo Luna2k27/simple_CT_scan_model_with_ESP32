@@ -94,6 +94,21 @@ pub enum AppEvent {
     LoadScanModelRequested {
         scan_id: String,
     },
+    RefreshSerialPortsRequested,
+    ConnectTurntableRequested {
+        port: String,
+    },
+    DisconnectTurntableRequested,
+    SetTurntableSpeedRequested {
+        speed_pct: f32,
+        force: bool,
+    },
+    SetTurntableDirectionRequested {
+        direction: i8,
+    },
+    SetTurntableRunningRequested {
+        running: bool,
+    },
     HardwareConnected {
         port: String,
         baud_rate: u32,

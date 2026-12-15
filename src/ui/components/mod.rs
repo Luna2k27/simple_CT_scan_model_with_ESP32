@@ -5,5 +5,6 @@ pub mod error_state;
 pub mod loading_state;
 pub mod panel_header;
 pub mod status_badge;
+pub mod turntable_controls;
 pub mod vector_icon;
 pub mod viewport_frame;

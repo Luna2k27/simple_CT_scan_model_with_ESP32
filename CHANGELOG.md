@@ -15,6 +15,7 @@ All notable changes to **3D Scanner Studio** will be documented in this file.
 - Upgraded `target_tracker.py` with rotation-invariant chromatic/foreground whole-object locking & tracking so clicking any single colored face locks the entire multicolored polyhedron (even against cluttered room/desk backgrounds) and stays locked throughout a 360° rotation as different colored faces rotate into view.
 - Added `HorizontalRotationTracker` (`polyhedron_recognizer.py`) and horizontal-only 360° lateral-face reconstruction (`polyhedron_reconstructor.py`): tracks angular rotation (`0° -> 360°`) around the vertical axis, tracks discovered/captured lateral faces (default 4 for a cube; top/bottom faces excluded), triggers rotation-aware auto-capture and loop-closure pause, and reconstructs watertight colored 3D prisms from horizontal views while keeping the existing scanning protocol unchanged.
 - Added **Auto-Lock** button, live **360° Horizontal Rotation Cycle** progress & face-swatch panel, and `Lateral Faces` count setting in `Scanner` and `Expanded Live Camera View`.
+- Integrated live **Turntable Speed Controller (ULN2003)** over USB Serial (`115200` baud) in `src/subsystems/hardware.rs`, `src/ui/components/turntable_controls.rs`, `Scanner`, `Settings`, and `UNOCODE/stepper/stepper.ino` with COM port discovery, connect/disconnect, real-time `0.0–12.0 RPM` speed slider, `Start/Stop`, `CW/CCW` direction toggle, and speed presets.
 
 ## [0.3.0-m3] - 2026-12-14 (Milestone 3: Scanning)
 

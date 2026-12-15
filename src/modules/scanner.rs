@@ -20,6 +20,7 @@ use crate::ui::components::error_state::error_state;
 use crate::ui::components::loading_state::loading_state;
 use crate::ui::components::panel_header::panel_header;
 use crate::ui::components::status_badge::{status_badge, BadgeTone};
+use crate::ui::components::turntable_controls::render_turntable_controls;
 use crate::ui::theme::ThemePalette;
 
 #[derive(Default)]
@@ -443,6 +444,9 @@ impl AppModule for ScannerModule {
             error_state(ui, "Scanner Error", err);
         }
 
+        ui.add_space(10.0);
+        render_turntable_controls(ui, ctx, "scanner_turntable");
+
         ui.add_space(12.0);
 
         // Split view: Live preview + guidance (left) and Capture Gallery (right)
@@ -454,83 +458,82 @@ impl AppModule for ScannerModule {
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(Margin::same(10))
                 .show(&mut cols[0], |ui| {
+                    ui.label(RichText::new("Live Camera Viewfinder").strong());
+                    ui.add_space(4.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Live Camera Viewfinder").strong());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(cam_connected, egui::Button::new("Zoom / Expand"))
-                                .on_hover_text("Open large zoomed preview window")
-                                .clicked()
-                            {
-                                ctx.subsystems.camera.expanded_preview_open = true;
-                            }
+                        let poly_on = ctx.subsystems.camera.polyhedron.enabled;
+                        let expected_faces =
+                            ctx.subsystems.camera.polyhedron.expected_lateral_faces;
+                        let poly_lbl = if poly_on {
+                            format!(
+                                "Polyhedron 360°: ON ({}/{})",
+                                ctx.subsystems.camera.polyhedron.seen_face_count,
+                                expected_faces
+                            )
+                        } else {
+                            "Polyhedron 360°: OFF".to_string()
+                        };
+                        if ui
+                            .selectable_label(poly_on, poly_lbl)
+                            .on_hover_text(
+                                "Enable blur-resilient multicolored polyhedron lateral-face detection & 360° horizontal rotation tracking",
+                            )
+                            .clicked()
+                        {
+                            ctx.events.publish(AppEvent::SetPolyhedronRecognitionRequested {
+                                enabled: !poly_on,
+                                expected_lateral_faces: Some(expected_faces),
+                            });
+                        }
 
-                            if ctx.subsystems.camera.target_lock.locked
-                                && ui.small_button("Unlock").clicked()
-                            {
-                                ctx.events.publish(AppEvent::ClearTargetRequested);
-                            } else if ctx.subsystems.camera.polyhedron.enabled
-                                && ctx.subsystems.camera.polyhedron.detected
-                            {
-                                if let Some([x, y, w, h]) = ctx.subsystems.camera.polyhedron.bbox {
-                                    if ui
-                                        .small_button("Auto-Lock")
-                                        .on_hover_text(
-                                            "Lock outline-only green box onto detected multicolored polyhedron",
-                                        )
-                                        .clicked()
-                                    {
-                                        ctx.events.publish(AppEvent::LockTargetBoxRequested {
-                                            x,
-                                            y,
-                                            w,
-                                            h,
-                                        });
-                                    }
+                        let lock_on = ctx.subsystems.camera.target_lock.enabled;
+                        let lock_lbl = if lock_on {
+                            "Target Lock: ON"
+                        } else {
+                            "Target Lock: OFF"
+                        };
+                        if ui
+                            .selectable_label(lock_on, lock_lbl)
+                            .on_hover_text(
+                                "Click or drag on the video to lock onto a target object (outline-only green box)",
+                            )
+                            .clicked()
+                        {
+                            ctx.subsystems.camera.target_lock.enabled = !lock_on;
+                        }
+
+                        if ctx.subsystems.camera.target_lock.locked
+                            && ui.small_button("Unlock").clicked()
+                        {
+                            ctx.events.publish(AppEvent::ClearTargetRequested);
+                        } else if ctx.subsystems.camera.polyhedron.enabled
+                            && ctx.subsystems.camera.polyhedron.detected
+                        {
+                            if let Some([x, y, w, h]) = ctx.subsystems.camera.polyhedron.bbox {
+                                if ui
+                                    .small_button("Auto-Lock")
+                                    .on_hover_text(
+                                        "Lock outline-only green box onto detected multicolored polyhedron",
+                                    )
+                                    .clicked()
+                                {
+                                    ctx.events.publish(AppEvent::LockTargetBoxRequested {
+                                        x,
+                                        y,
+                                        w,
+                                        h,
+                                    });
                                 }
                             }
+                        }
 
-                            let lock_on = ctx.subsystems.camera.target_lock.enabled;
-                            let lock_lbl = if lock_on {
-                                "Target Lock: ON"
-                            } else {
-                                "Target Lock: OFF"
-                            };
-                            if ui
-                                .selectable_label(lock_on, lock_lbl)
-                                .on_hover_text(
-                                    "Click or drag on the video to lock onto a target object (outline-only green box)",
-                                )
-                                .clicked()
-                            {
-                                ctx.subsystems.camera.target_lock.enabled = !lock_on;
-                            }
-
-                            let poly_on = ctx.subsystems.camera.polyhedron.enabled;
-                            let expected_faces =
-                                ctx.subsystems.camera.polyhedron.expected_lateral_faces;
-                            let poly_lbl = if poly_on {
-                                format!(
-                                    "Polyhedron 360°: ON ({}/{})",
-                                    ctx.subsystems.camera.polyhedron.seen_face_count,
-                                    expected_faces
-                                )
-                            } else {
-                                "Polyhedron 360°: OFF".to_string()
-                            };
-                            if ui
-                                .selectable_label(poly_on, poly_lbl)
-                                .on_hover_text(
-                                    "Enable blur-resilient multicolored polyhedron lateral-face detection & 360° horizontal rotation tracking",
-                                )
-                                .clicked()
-                            {
-                                ctx.events.publish(AppEvent::SetPolyhedronRecognitionRequested {
-                                    enabled: !poly_on,
-                                    expected_lateral_faces: Some(expected_faces),
-                                });
-                            }
-                        });
+                        if ui
+                            .add_enabled(cam_connected, egui::Button::new("Zoom / Expand"))
+                            .on_hover_text("Open large zoomed preview window")
+                            .clicked()
+                        {
+                            ctx.subsystems.camera.expanded_preview_open = true;
+                        }
                     });
                     ui.add_space(4.0);
                     if cam_connected && ctx.subsystems.camera.target_lock.enabled {

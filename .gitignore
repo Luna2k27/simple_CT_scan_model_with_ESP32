@@ -23,7 +23,7 @@
 Thumbs.db
 desktop.ini
 .vscode/
-.idea/
+.idea/.[,i]
 *.swp
 *.swo
 

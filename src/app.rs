@@ -1002,6 +1002,83 @@ impl ScannerStudioApp {
                     }
                 }
             }
+            AppEvent::RefreshSerialPortsRequested => match self.subsystems.hardware.refresh_ports() {
+                Ok(ports) => {
+                    let count = ports.len();
+                    self.state.push_log(
+                        "INFO",
+                        "Hardware",
+                        format!("Detected {count} serial port(s)"),
+                    );
+                }
+                Err(err) => {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            },
+            AppEvent::ConnectTurntableRequested { port } => {
+                match self.subsystems.hardware.connect(port) {
+                    Ok(()) => {
+                        let baud_rate = self.subsystems.hardware.baud_rate;
+                        self.state.push_log(
+                            "INFO",
+                            "Hardware",
+                            format!("Connected turntable controller on {port} @ {baud_rate} baud"),
+                        );
+                        self.events.publish(AppEvent::HardwareConnected {
+                            port: port.clone(),
+                            baud_rate,
+                        });
+                        self.events.publish(AppEvent::Notification {
+                            level: NotificationLevel::Success,
+                            message: format!("Turntable connected on {port}"),
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.user_message();
+                        self.state.push_log("ERROR", "Hardware", &msg);
+                        self.events.publish(AppEvent::HardwareError(msg.clone()));
+                        self.events.publish(AppEvent::Notification {
+                            level: NotificationLevel::Error,
+                            message: msg,
+                        });
+                    }
+                }
+            }
+            AppEvent::DisconnectTurntableRequested => {
+                self.subsystems.hardware.disconnect();
+                self.state
+                    .push_log("INFO", "Hardware", "Disconnected turntable controller");
+                self.events.publish(AppEvent::HardwareDisconnected {
+                    reason: Some("Disconnected by user".to_string()),
+                });
+            }
+            AppEvent::SetTurntableSpeedRequested { speed_pct, force } => {
+                if let Err(err) = self
+                    .subsystems
+                    .hardware
+                    .set_speed_percent(*speed_pct, *force)
+                {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            }
+            AppEvent::SetTurntableDirectionRequested { direction } => {
+                if let Err(err) = self.subsystems.hardware.set_direction(*direction) {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            }
+            AppEvent::SetTurntableRunningRequested { running } => {
+                if let Err(err) = self.subsystems.hardware.set_running(*running) {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            }
             AppEvent::TaskStarted { task_id, label } => {
                 tracing::info!(task_id, label = %label, "Background task started");
                 self.state
@@ -1038,6 +1115,9 @@ impl eframe::App for ScannerStudioApp {
 
         self.tasks.poll(&mut self.events, &mut self.state);
         self.poll_python_worker(ctx);
+        if self.subsystems.hardware.is_connected() {
+            let _ = self.subsystems.hardware.poll_serial_line();
+        }
 
         // Drive automatic interval capture timer without blocking the UI thread.
         // If Target Lock is active and a locked object temporarily leaves frame, wait before capturing.
@@ -1115,12 +1195,16 @@ impl eframe::App for ScannerStudioApp {
 
         self.process_events(ctx, render_state);
 
-        if self.state.active_task_count > 0 || self.state.camera_status.is_connected() {
+        if self.state.active_task_count > 0
+            || self.state.camera_status.is_connected()
+            || self.subsystems.hardware.is_connected()
+        {
             ctx.request_repaint_after(Duration::from_millis(40));
         }
     }
 
     fn on_exit(&mut self) {
+        self.subsystems.hardware.disconnect();
         self.subsystems.camera.stop_stream();
         self.subsystems.vision.shutdown();
     }

@@ -8,7 +8,8 @@ use crate::core::events::{AppEvent, NotificationLevel};
 use crate::core::module_interface::{AppModule, ModuleContext, ModuleStatus};
 use crate::core::navigation::{module_ids, ModuleSection};
 use crate::ui::components::panel_header::panel_header;
-use crate::ui::components::status_badge::{status_badge, BadgeTone};
+use crate::ui::components::status_badge::BadgeTone;
+use crate::ui::components::turntable_controls::render_turntable_controls;
 use crate::ui::theme::ThemePalette;
 
 #[derive(Default)]
@@ -158,17 +159,9 @@ impl AppModule for SettingsModule {
                     });
 
                 ui.add_space(14.0);
-                ui.label(RichText::new("Future Hardware Extension (Serial)").strong());
+                ui.label(RichText::new("Turntable Hardware Controller (Serial)").strong());
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Scan Serial Ports").clicked() {
-                        if let Err(err) = ctx.subsystems.hardware.refresh_ports() {
-                            ctx.state.push_log("ERROR", "Hardware", err.user_message());
-                        }
-                    }
-                    let count = ctx.subsystems.hardware.discovered_ports.len();
-                    status_badge(ui, &format!("{count} ports detected"), BadgeTone::Neutral);
-                });
+                render_turntable_controls(ui, ctx, "settings_turntable");
             });
 
         ui.add_space(12.0);
