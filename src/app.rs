@@ -15,8 +15,13 @@ use crate::modules::register_builtin_modules;
 use crate::subsystems::camera::{
     CameraControls, CameraDeviceInfo, PolyhedronLiveState, TargetLockState,
 };
-use crate::subsystems::reconstruction::{ReconstructionReport, ReconstructionRunState};
-use crate::subsystems::scanning::{CapturedFrameInfo, ScanSessionStatus, ScanningSubsystem};
+use crate::subsystems::reconstruction::{
+    ReconstructionPipeline, ReconstructionReport, ReconstructionRunState,
+};
+use crate::subsystems::scanning::{
+    AutoTurntableState, CapturedFrameInfo, DatasetValidationReport, ScanMode, ScanSessionStatus,
+    ScanningSubsystem,
+};
 use crate::subsystems::vision::{update_python_status, EngineResponse, WorkerOutput};
 use crate::subsystems::Subsystems;
 use crate::ui;
@@ -42,6 +47,19 @@ impl ScannerStudioApp {
         let mut events = EventBus::new();
         let mut tasks = TaskManager::new()?;
         let mut subsystems = Subsystems::new();
+        subsystems.scanning.rotation_range_deg = state.config.scanner.rotation_range;
+        subsystems.scanning.angle_step_deg = state.config.scanner.angle_step;
+        subsystems.scanning.capture_burst_frames = state.config.scanner.capture_frames.max(1);
+        subsystems.scanning.settle_time_ms = state.config.scanner.settle_time_ms;
+        subsystems.scanning.auto_segmentation = state.config.scanner.auto_segmentation;
+        subsystems.hardware.rev_duration_ms = state.config.scanner.rev_duration_ms;
+        subsystems.camera.settings.resolution = (
+            state.config.scanner.camera_resolution[0],
+            state.config.scanner.camera_resolution[1],
+        );
+        if state.config.scanner.reconstruction_method == "visual_hull" {
+            subsystems.reconstruction.pipeline = ReconstructionPipeline::VisualHull;
+        }
 
         if let Err(err) = subsystems.storage.ensure_directories(&state.config.paths) {
             tracing::warn!(error = %err, "Unable to verify workspace data directories");
@@ -53,6 +71,8 @@ impl ScannerStudioApp {
         subsystems
             .reconstruction
             .refresh_saved_scans(std::path::Path::new(&state.config.paths.scans_dir));
+        let presets_dir = PathBuf::from(&state.config.paths.models_dir).join("presets");
+        subsystems.presets.discover_manifest_presets(&presets_dir);
 
         let mut registry = ModuleRegistry::new();
         register_builtin_modules(&mut registry)?;
@@ -153,11 +173,30 @@ impl ScannerStudioApp {
                     self.subsystems.scanning.capture_in_flight = false;
                     self.subsystems.scanning.auto_capture_running = false;
                     self.subsystems.scanning.next_auto_capture_at = None;
+                    if let AutoTurntableState::Capturing { step_index, .. }
+                    | AutoTurntableState::WaitingMotorMove { step_index, .. }
+                    | AutoTurntableState::Settling { step_index, .. } =
+                        self.subsystems.scanning.turntable_state
+                    {
+                        self.subsystems.scanning.turntable_state = AutoTurntableState::Paused {
+                            step_index,
+                            reason: msg.clone(),
+                        };
+                    }
                     if matches!(self.subsystems.scanning.status, ScanSessionStatus::Starting) {
                         self.subsystems.scanning.status = ScanSessionStatus::Idle;
                     }
                     self.subsystems.scanning.last_error = Some(msg.clone());
                     self.state.push_log("ERROR", "Scanner", &msg);
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Error,
+                        message: msg,
+                    });
+                }
+                _ if code == "EXPORT_FAILED" => {
+                    self.subsystems.export.in_progress = false;
+                    self.subsystems.export.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Export", &msg);
                     self.events.publish(AppEvent::Notification {
                         level: NotificationLevel::Error,
                         message: msg,
@@ -369,8 +408,9 @@ impl ScannerStudioApp {
                 self.subsystems.scanning.last_error = None;
                 self.subsystems.scanning.capture_in_flight = false;
                 self.subsystems.scanning.last_capture_at = None;
+                self.subsystems.scanning.validation_report = None;
                 self.subsystems.camera.polyhedron.reset_detection();
-                if self.subsystems.scanning.selected_mode == crate::subsystems::scanning::ScanMode::AutoInterval {
+                if self.subsystems.scanning.selected_mode == ScanMode::AutoInterval {
                     self.subsystems.scanning.auto_capture_running = true;
                     self.subsystems.scanning.next_auto_capture_at = Some(
                         Instant::now()
@@ -378,6 +418,20 @@ impl ScannerStudioApp {
                                 self.subsystems.scanning.interval_seconds.max(0.5),
                             ),
                     );
+                } else if self.subsystems.scanning.selected_mode == ScanMode::AutomatedTurntable {
+                    let angles = self.subsystems.scanning.planned_angles();
+                    self.subsystems.scanning.target_frames = angles.len();
+                    self.subsystems.scanning.turntable_schedule = angles.clone();
+                    if let Some(&first_angle) = angles.first() {
+                        let _ = self.subsystems.hardware.set_running(false);
+                        let _ = self.subsystems.hardware.zero_position();
+                        let settle = Duration::from_millis(self.subsystems.scanning.settle_time_ms);
+                        self.subsystems.scanning.turntable_state = AutoTurntableState::Settling {
+                            step_index: 0,
+                            target_angle_deg: first_angle,
+                            capture_at: Instant::now() + settle,
+                        };
+                    }
                 }
                 self.state.push_log(
                     "INFO",
@@ -389,11 +443,70 @@ impl ScannerStudioApp {
                     session_dir,
                 });
             }
+            "background_reference_captured" => {
+                self.subsystems.scanning.has_background_reference = true;
+                self.state.push_log(
+                    "INFO",
+                    "Scanner",
+                    "Captured empty-turntable background reference for silhouette segmentation",
+                );
+                self.events.publish(AppEvent::Notification {
+                    level: NotificationLevel::Success,
+                    message: "Background reference captured. Place your object on the turntable to scan."
+                        .to_string(),
+                });
+            }
+            "background_reference_cleared" => {
+                self.subsystems.scanning.has_background_reference = false;
+                self.state
+                    .push_log("INFO", "Scanner", "Cleared background reference");
+            }
+            "scan_dataset_validated" => {
+                let value = serde_json::Value::Object(resp.payload.into_iter().collect());
+                if let Ok(report) = serde_json::from_value::<DatasetValidationReport>(value) {
+                    let summary = format!(
+                        "Dataset validated: {}/{} positions ({} valid masks, {} missing)",
+                        report.captured_count,
+                        report.expected_count,
+                        report.valid_mask_count,
+                        report.missing_angles.len()
+                    );
+                    let lvl = if report.ready_for_reconstruction {
+                        "INFO"
+                    } else {
+                        "WARN"
+                    };
+                    self.state.push_log(lvl, "Scanner", &summary);
+                    self.subsystems.scanning.validation_report = Some(report);
+                }
+            }
+            "model_exported" => {
+                self.subsystems.export.in_progress = false;
+                self.subsystems.export.last_error = None;
+                let path = resp
+                    .payload
+                    .get("output_path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default()
+                    .to_string();
+                let bytes = resp
+                    .payload
+                    .get("bytes")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                self.subsystems.export.last_exported_path = Some(path.clone());
+                self.subsystems.export.last_exported_bytes = Some(bytes);
+                let msg = format!("Exported 3D model to {path} ({bytes} bytes)");
+                self.state.push_log("INFO", "Export", &msg);
+                self.events.publish(AppEvent::Notification {
+                    level: NotificationLevel::Success,
+                    message: msg,
+                });
+            }
             "frame_captured" => {
                 self.subsystems.scanning.capture_in_flight = false;
                 let value = serde_json::Value::Object(resp.payload.into_iter().collect());
                 if let Ok(frame) = serde_json::from_value::<CapturedFrameInfo>(value) {
-                    let count = self.subsystems.scanning.frames.len() + 1;
                     let note = if frame.warnings.is_empty() {
                         format!("Captured {} (sharpness {:.1})", frame.filename, frame.blur_score)
                     } else {
@@ -405,7 +518,17 @@ impl ScannerStudioApp {
                         "WARN"
                     };
                     self.state.push_log(lvl, "Scanner", note);
-                    self.subsystems.scanning.frames.push(frame.clone());
+                    if let Some(pos) = self
+                        .subsystems
+                        .scanning
+                        .frames
+                        .iter()
+                        .position(|f| f.frame_id == frame.frame_id)
+                    {
+                        self.subsystems.scanning.frames[pos] = frame.clone();
+                    } else {
+                        self.subsystems.scanning.frames.push(frame.clone());
+                    }
                     self.subsystems.scanning.last_capture_at = Some(Instant::now());
                     self.state.current_project.dirty = true;
                     if self.subsystems.scanning.auto_capture_running {
@@ -414,11 +537,51 @@ impl ScannerStudioApp {
                         );
                         self.subsystems.scanning.next_auto_capture_at = Some(Instant::now() + wait);
                     }
+
+                    // Advance automated 360° turntable state machine after burst capture finishes.
+                    if let AutoTurntableState::Capturing { step_index, .. } =
+                        self.subsystems.scanning.turntable_state
+                    {
+                        let next_index = step_index + 1;
+                        if next_index < self.subsystems.scanning.turntable_schedule.len() {
+                            let prev_angle = self.subsystems.scanning.turntable_schedule[step_index];
+                            let next_angle = self.subsystems.scanning.turntable_schedule[next_index];
+                            let delta = next_angle - prev_angle;
+                            match self.subsystems.hardware.move_degrees(delta) {
+                                Ok(()) => {
+                                    self.subsystems.scanning.turntable_state =
+                                        AutoTurntableState::WaitingMotorMove {
+                                            step_index: next_index,
+                                            target_angle_deg: next_angle,
+                                        };
+                                }
+                                Err(err) => {
+                                    let msg = err.user_message();
+                                    self.subsystems.scanning.turntable_state =
+                                        AutoTurntableState::Paused {
+                                            step_index: next_index,
+                                            reason: msg.clone(),
+                                        };
+                                    self.subsystems.scanning.last_error = Some(msg.clone());
+                                    self.events.publish(AppEvent::Notification {
+                                        level: NotificationLevel::Error,
+                                        message: msg,
+                                    });
+                                }
+                            }
+                        } else {
+                            self.subsystems.scanning.turntable_state = AutoTurntableState::Idle;
+                            let _ = self.subsystems.hardware.set_running(false);
+                            self.events.publish(AppEvent::FinishScanSessionRequested);
+                        }
+                    }
+
                     let target = self.subsystems.scanning.target_frames.max(1);
+                    let cur_count = self.subsystems.scanning.frames.len();
                     self.state.current_operation =
-                        format!("Scanning ({count}/{target} frames)");
+                        format!("Scanning ({cur_count}/{target} frames)");
                     self.state.operation_progress =
-                        OperationProgress::Determinate((count as f32 / target as f32).min(1.0));
+                        OperationProgress::Determinate((cur_count as f32 / target as f32).min(1.0));
                     self.events.publish(AppEvent::ScanFrameCaptured(frame));
                 }
             }
@@ -463,6 +626,7 @@ impl ScannerStudioApp {
                 self.subsystems.scanning.auto_capture_running = false;
                 self.subsystems.scanning.next_auto_capture_at = None;
                 self.subsystems.scanning.capture_in_flight = false;
+                self.subsystems.scanning.turntable_state = AutoTurntableState::Idle;
                 self.subsystems.scanning.status = ScanSessionStatus::Completed {
                     scan_id: scan_id.clone(),
                     session_dir: session_dir.clone(),
@@ -470,6 +634,11 @@ impl ScannerStudioApp {
                     good_frame_count,
                     ready_for_reconstruction: ready,
                 };
+                if !session_dir.is_empty() {
+                    self.events.publish(AppEvent::ValidateScanDatasetRequested {
+                        scan_dir: session_dir.clone(),
+                    });
+                }
                 self.state.current_project.scan_count += 1;
                 self.state.current_operation = "Idle".to_string();
                 self.state.operation_progress = OperationProgress::Idle;
@@ -599,6 +768,7 @@ impl ScannerStudioApp {
                         .load_model_files(scan_id.clone(), pc_path, mesh_path)
                     {
                         Ok(_) => {
+                            self.subsystems.presets.active_preset_id = None;
                             self.state.current_project.loaded_model = Some(scan_id.clone());
                         }
                         Err(err) => {
@@ -792,6 +962,8 @@ impl ScannerStudioApp {
                 brightness,
                 contrast,
                 exposure,
+                focus,
+                autofocus,
             } => {
                 if let Err(err) = self.subsystems.vision.send_command(
                     "update_camera_settings",
@@ -799,6 +971,8 @@ impl ScannerStudioApp {
                         "brightness": brightness,
                         "contrast": contrast,
                         "exposure": exposure,
+                        "focus": focus,
+                        "autofocus": autofocus,
                     }),
                 ) {
                     self.state.push_log("ERROR", "Camera", err.user_message());
@@ -859,10 +1033,38 @@ impl ScannerStudioApp {
                     self.state.push_log("WARN", "Scanner", msg);
                     return;
                 }
+                if self.subsystems.scanning.selected_mode == ScanMode::AutomatedTurntable
+                    && !self.subsystems.hardware.is_connected()
+                {
+                    let msg = "Connect YOLO UNO turntable controller (Grove A3-A2) before starting an Automated 360° Turntable Scan.";
+                    self.subsystems.scanning.last_error = Some(msg.to_string());
+                    self.state.push_log("WARN", "Scanner", msg);
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Warning,
+                        message: msg.to_string(),
+                    });
+                    return;
+                }
                 let scans_root = PathBuf::from(&self.state.config.paths.scans_dir);
                 let _ = std::fs::create_dir_all(&scans_root);
                 let scan_id = ScanningSubsystem::next_scan_id(&scans_root);
                 let session_dir = scans_root.join(&scan_id);
+
+                let (res_w, res_h) = self
+                    .subsystems
+                    .camera
+                    .actual_resolution
+                    .unwrap_or(self.subsystems.camera.settings.resolution);
+                let scan_config = serde_json::json!({
+                    "rotation_range": self.subsystems.scanning.rotation_range_deg,
+                    "angle_step": self.subsystems.scanning.angle_step_deg,
+                    "capture_frames": self.subsystems.scanning.capture_burst_frames,
+                    "settle_time_ms": self.subsystems.scanning.settle_time_ms,
+                    "camera_resolution": [res_w, res_h],
+                    "auto_segmentation": self.subsystems.scanning.auto_segmentation,
+                    "reconstruction_method": self.subsystems.reconstruction.pipeline.protocol_name(),
+                    "rev_duration_ms": self.subsystems.hardware.rev_duration_ms,
+                });
 
                 self.subsystems.scanning.status = ScanSessionStatus::Starting;
                 self.subsystems.scanning.last_error = None;
@@ -873,12 +1075,114 @@ impl ScannerStudioApp {
                         "session_dir": session_dir.display().to_string(),
                         "mode": self.subsystems.scanning.selected_mode.protocol_name(),
                         "blur_threshold": self.subsystems.scanning.blur_threshold,
+                        "scan_config": scan_config,
                     }),
                 ) {
                     let msg = err.user_message();
                     self.subsystems.scanning.status = ScanSessionStatus::Idle;
                     self.subsystems.scanning.last_error = Some(msg.clone());
                     self.state.push_log("ERROR", "Scanner", &msg);
+                }
+            }
+            AppEvent::CaptureBackgroundReferenceRequested => {
+                if let Err(err) = self
+                    .subsystems
+                    .vision
+                    .send_command("capture_background_reference", serde_json::json!({}))
+                {
+                    let msg = err.user_message();
+                    self.subsystems.scanning.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Scanner", &msg);
+                }
+            }
+            AppEvent::ClearBackgroundReferenceRequested => {
+                let _ = self
+                    .subsystems
+                    .vision
+                    .send_command("clear_background_reference", serde_json::json!({}));
+            }
+            AppEvent::CaptureAngleBurstRequested {
+                capture_index,
+                commanded_angle_deg,
+                actual_angle_deg,
+            } => {
+                if !self.subsystems.scanning.is_active() || self.subsystems.scanning.capture_in_flight {
+                    return;
+                }
+                self.subsystems.scanning.capture_in_flight = true;
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "capture_angle_burst",
+                    serde_json::json!({
+                        "capture_index": capture_index,
+                        "commanded_angle_deg": commanded_angle_deg,
+                        "actual_angle_deg": actual_angle_deg,
+                        "capture_frames": self.subsystems.scanning.capture_burst_frames,
+                        "blur_threshold": self.subsystems.scanning.blur_threshold,
+                        "auto_segmentation": self.subsystems.scanning.auto_segmentation,
+                    }),
+                ) {
+                    self.subsystems.scanning.capture_in_flight = false;
+                    let msg = err.user_message();
+                    self.subsystems.scanning.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Scanner", &msg);
+                }
+            }
+            AppEvent::RetakeAngleRequested { angle_deg } => {
+                if !self.subsystems.scanning.is_active() || self.subsystems.scanning.capture_in_flight {
+                    return;
+                }
+                let idx = self
+                    .subsystems
+                    .scanning
+                    .turntable_schedule
+                    .iter()
+                    .position(|a| (*a - *angle_deg).abs() < 0.25)
+                    .unwrap_or(self.subsystems.scanning.frames.len());
+                self.events.publish(AppEvent::CaptureAngleBurstRequested {
+                    capture_index: idx,
+                    commanded_angle_deg: *angle_deg,
+                    actual_angle_deg: Some(self.subsystems.hardware.current_angle_deg),
+                });
+            }
+            AppEvent::PauseAutomatedScanRequested => {
+                let _ = self.subsystems.hardware.set_running(false);
+                if let AutoTurntableState::WaitingMotorMove { step_index, .. }
+                | AutoTurntableState::Settling { step_index, .. }
+                | AutoTurntableState::Capturing { step_index, .. } =
+                    self.subsystems.scanning.turntable_state
+                {
+                    self.subsystems.scanning.turntable_state = AutoTurntableState::Paused {
+                        step_index,
+                        reason: "Paused by user".to_string(),
+                    };
+                }
+            }
+            AppEvent::ResumeAutomatedScanRequested => {
+                if let AutoTurntableState::Paused { step_index, .. } =
+                    self.subsystems.scanning.turntable_state
+                {
+                    if let Some(&target_angle) =
+                        self.subsystems.scanning.turntable_schedule.get(step_index)
+                    {
+                        self.subsystems.scanning.last_error = None;
+                        let settle = Duration::from_millis(self.subsystems.scanning.settle_time_ms);
+                        self.subsystems.scanning.turntable_state = AutoTurntableState::Settling {
+                            step_index,
+                            target_angle_deg: target_angle,
+                            capture_at: Instant::now() + settle,
+                        };
+                    }
+                }
+            }
+            AppEvent::ValidateScanDatasetRequested { scan_dir } => {
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "validate_scan_dataset",
+                    serde_json::json!({
+                        "scan_dir": scan_dir,
+                        "blur_threshold": self.subsystems.scanning.blur_threshold.min(60.0),
+                    }),
+                ) {
+                    self.state.push_log("ERROR", "Scanner", err.user_message());
                 }
             }
             AppEvent::CaptureFrameRequested => {
@@ -920,6 +1224,8 @@ impl ScannerStudioApp {
             AppEvent::CancelScanSessionRequested => {
                 self.subsystems.scanning.auto_capture_running = false;
                 self.subsystems.scanning.next_auto_capture_at = None;
+                self.subsystems.scanning.turntable_state = AutoTurntableState::Idle;
+                let _ = self.subsystems.hardware.set_running(false);
                 if self.subsystems.vision.is_worker_running() {
                     let _ = self
                         .subsystems
@@ -987,6 +1293,7 @@ impl ScannerStudioApp {
                         scan.mesh_path.as_deref(),
                     ) {
                         Ok(_) => {
+                            self.subsystems.presets.active_preset_id = None;
                             self.state.current_project.loaded_model = Some(scan.scan_id.clone());
                             self.state.push_log(
                                 "INFO",
@@ -999,6 +1306,42 @@ impl ScannerStudioApp {
                             self.subsystems.rendering.last_error = Some(msg.clone());
                             self.state.push_log("ERROR", "3DViewer", &msg);
                         }
+                    }
+                }
+            }
+            AppEvent::LoadPresetModelRequested { preset_id } => {
+                let presets_cache =
+                    PathBuf::from(&self.state.config.paths.models_dir).join("presets");
+                let _ = self.subsystems.presets.discover_manifest_presets(&presets_cache);
+                match self
+                    .subsystems
+                    .presets
+                    .load_preset_model(preset_id, Some(&presets_cache))
+                {
+                    Ok(model) => {
+                        let name = model.name.clone();
+                        let pts = model.points.len();
+                        let tris = model.mesh_triangles.len();
+                        self.subsystems.rendering.load_loaded_model(model);
+                        self.subsystems.presets.selected_preset_id = preset_id.clone();
+                        self.subsystems.presets.active_preset_id = Some(preset_id.clone());
+                        self.state.current_project.loaded_model = Some(name.clone());
+                        let summary =
+                            format!("Loaded preset '{name}' ({pts} pts, {tris} tris)");
+                        self.state.push_log("INFO", "3DViewer", &summary);
+                        self.events.publish(AppEvent::Notification {
+                            level: NotificationLevel::Info,
+                            message: summary,
+                        });
+                    }
+                    Err(err) => {
+                        let msg = err.user_message();
+                        self.subsystems.rendering.last_error = Some(msg.clone());
+                        self.state.push_log("ERROR", "3DViewer", &msg);
+                        self.events.publish(AppEvent::Notification {
+                            level: NotificationLevel::Error,
+                            message: msg,
+                        });
                     }
                 }
             }
@@ -1079,6 +1422,70 @@ impl ScannerStudioApp {
                     self.events.publish(AppEvent::HardwareError(msg));
                 }
             }
+            AppEvent::SetTurntableRevDurationRequested { rev_ms } => {
+                if let Err(err) = self.subsystems.hardware.set_rev_duration_ms(*rev_ms) {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            }
+            AppEvent::MoveTurntableDegreesRequested { delta_deg } => {
+                if let Err(err) = self.subsystems.hardware.move_degrees(*delta_deg) {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            }
+            AppEvent::PulseTurntableMsRequested { ms } => {
+                if let Err(err) = self.subsystems.hardware.pulse_ms(*ms) {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            }
+            AppEvent::ZeroTurntablePositionRequested => {
+                if let Err(err) = self.subsystems.hardware.zero_position() {
+                    let msg = err.user_message();
+                    self.state.push_log("ERROR", "Hardware", &msg);
+                    self.events.publish(AppEvent::HardwareError(msg));
+                }
+            }
+            AppEvent::ExportModelRequested => {
+                let Some(model) = &self.subsystems.rendering.loaded_model else {
+                    let msg = "Load or reconstruct a 3D model before exporting.".to_string();
+                    self.subsystems.export.last_error = Some(msg.clone());
+                    self.events.publish(AppEvent::Notification {
+                        level: NotificationLevel::Warning,
+                        message: msg,
+                    });
+                    return;
+                };
+                let ext = self.subsystems.export.selected_format.extension();
+                let stem = self.subsystems.export.filename.trim();
+                let safe_stem = if stem.is_empty() {
+                    model.name.as_str()
+                } else {
+                    stem
+                };
+                let out_path = PathBuf::from(&self.subsystems.export.output_dir)
+                    .join(format!("{safe_stem}.{ext}"));
+                self.subsystems.export.in_progress = true;
+                self.subsystems.export.last_error = None;
+                if let Err(err) = self.subsystems.vision.send_command(
+                    "export_model",
+                    serde_json::json!({
+                        "mesh_path": model.mesh_path,
+                        "point_cloud_path": model.point_cloud_path,
+                        "output_path": out_path.display().to_string(),
+                        "format": ext,
+                    }),
+                ) {
+                    self.subsystems.export.in_progress = false;
+                    let msg = err.user_message();
+                    self.subsystems.export.last_error = Some(msg.clone());
+                    self.state.push_log("ERROR", "Export", &msg);
+                }
+            }
             AppEvent::TaskStarted { task_id, label } => {
                 tracing::info!(task_id, label = %label, "Background task started");
                 self.state
@@ -1117,6 +1524,85 @@ impl eframe::App for ScannerStudioApp {
         self.poll_python_worker(ctx);
         if self.subsystems.hardware.is_connected() {
             let _ = self.subsystems.hardware.poll_serial_line();
+            if let Some(timeout_msg) = self.subsystems.hardware.check_move_timeout() {
+                self.state.push_log("ERROR", "Hardware", &timeout_msg);
+                if let AutoTurntableState::WaitingMotorMove { step_index, .. } =
+                    self.subsystems.scanning.turntable_state
+                {
+                    self.subsystems.scanning.turntable_state = AutoTurntableState::Paused {
+                        step_index,
+                        reason: timeout_msg.clone(),
+                    };
+                    self.subsystems.scanning.last_error = Some(timeout_msg.clone());
+                }
+                self.events.publish(AppEvent::Notification {
+                    level: NotificationLevel::Error,
+                    message: timeout_msg,
+                });
+            }
+        }
+
+        // Drive synchronized single-axis automated 360° turntable scan state machine.
+        if self.subsystems.scanning.is_active()
+            && self.subsystems.scanning.selected_mode == ScanMode::AutomatedTurntable
+        {
+            match self.subsystems.scanning.turntable_state.clone() {
+                AutoTurntableState::WaitingMotorMove {
+                    step_index,
+                    target_angle_deg,
+                } => {
+                    if !self.subsystems.hardware.is_connected() {
+                        let msg = "YOLO UNO disconnected during automated scan.".to_string();
+                        self.subsystems.scanning.turntable_state = AutoTurntableState::Paused {
+                            step_index,
+                            reason: msg.clone(),
+                        };
+                        self.subsystems.scanning.last_error = Some(msg.clone());
+                        self.events.publish(AppEvent::Notification {
+                            level: NotificationLevel::Error,
+                            message: msg,
+                        });
+                    } else if self.subsystems.hardware.take_move_done() {
+                        let settle =
+                            Duration::from_millis(self.subsystems.scanning.settle_time_ms);
+                        self.subsystems.scanning.turntable_state = AutoTurntableState::Settling {
+                            step_index,
+                            target_angle_deg,
+                            capture_at: Instant::now() + settle,
+                        };
+                    }
+                }
+                AutoTurntableState::Settling {
+                    step_index,
+                    target_angle_deg,
+                    capture_at,
+                } => {
+                    if !self.state.camera_status.is_connected() {
+                        let msg = "Camera disconnected during automated scan.".to_string();
+                        self.subsystems.scanning.turntable_state = AutoTurntableState::Paused {
+                            step_index,
+                            reason: msg.clone(),
+                        };
+                        self.subsystems.scanning.last_error = Some(msg);
+                    } else if Instant::now() >= capture_at
+                        && !self.subsystems.scanning.capture_in_flight
+                        && !self.subsystems.hardware.is_moving
+                    {
+                        self.subsystems.scanning.turntable_state = AutoTurntableState::Capturing {
+                            step_index,
+                            target_angle_deg,
+                        };
+                        self.events.publish(AppEvent::CaptureAngleBurstRequested {
+                            capture_index: step_index,
+                            commanded_angle_deg: target_angle_deg,
+                            actual_angle_deg: Some(self.subsystems.hardware.current_angle_deg),
+                        });
+                    }
+                }
+                AutoTurntableState::Idle
+                | AutoTurntableState::Capturing { .. }
+                | AutoTurntableState::Paused { .. } => {}
+            }
         }
 
         // Drive automatic interval capture timer without blocking the UI thread.

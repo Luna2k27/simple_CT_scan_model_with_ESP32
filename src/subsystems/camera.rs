@@ -30,6 +30,10 @@ pub struct CameraControls {
     pub brightness: CameraControlValue,
     pub contrast: CameraControlValue,
     pub exposure: CameraControlValue,
+    #[serde(default)]
+    pub focus: CameraControlValue,
+    #[serde(default)]
+    pub autofocus: CameraControlValue,
 }
 
 #[derive(Debug, Clone)]

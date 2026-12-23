@@ -39,12 +39,16 @@ impl ExportFormat {
     }
 }
 
-/// Centralized export coordinator (Milestone 6 wires actual Open3D / Python validation).
+/// Centralized export coordinator backed by Open3D in the Python engine.
 pub struct ExportSubsystem {
     pub selected_format: ExportFormat,
     pub filename: String,
     pub output_dir: String,
     pub export_textures: bool,
+    pub in_progress: bool,
+    pub last_exported_path: Option<String>,
+    pub last_exported_bytes: Option<u64>,
+    pub last_error: Option<String>,
 }
 
 impl Default for ExportSubsystem {
@@ -54,6 +58,10 @@ impl Default for ExportSubsystem {
             filename: "model_export".to_string(),
             output_dir: "data/models".to_string(),
             export_textures: true,
+            in_progress: false,
+            last_exported_path: None,
+            last_exported_bytes: None,
+            last_error: None,
         }
     }
 }

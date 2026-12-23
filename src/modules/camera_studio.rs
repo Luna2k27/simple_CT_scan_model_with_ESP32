@@ -21,6 +21,8 @@ pub struct CameraStudioModule {
     brightness_draft: Option<f64>,
     contrast_draft: Option<f64>,
     exposure_draft: Option<f64>,
+    focus_draft: Option<f64>,
+    autofocus_draft: Option<bool>,
 }
 
 impl CameraStudioModule {
@@ -29,6 +31,11 @@ impl CameraStudioModule {
         self.brightness_draft = controls.brightness.supported.then_some(controls.brightness.value);
         self.contrast_draft = controls.contrast.supported.then_some(controls.contrast.value);
         self.exposure_draft = controls.exposure.supported.then_some(controls.exposure.value);
+        self.focus_draft = controls.focus.supported.then_some(controls.focus.value);
+        self.autofocus_draft = controls
+            .autofocus
+            .supported
+            .then_some(controls.autofocus.value > 0.5);
     }
 }
 
@@ -75,6 +82,8 @@ impl AppModule for CameraStudioModule {
                 self.brightness_draft = None;
                 self.contrast_draft = None;
                 self.exposure_draft = None;
+                self.focus_draft = None;
+                self.autofocus_draft = None;
             }
             _ => {}
         }
@@ -469,6 +478,29 @@ impl AppModule for CameraStudioModule {
             );
         }
 
+        if controls.autofocus.supported {
+            any_supported = true;
+            let val = self
+                .autofocus_draft
+                .get_or_insert(controls.autofocus.value > 0.5);
+            ui.checkbox(val, "Autofocus");
+        }
+
+        if controls.focus.supported {
+            any_supported = true;
+            let val = self.focus_draft.get_or_insert(controls.focus.value);
+            ui.horizontal(|ui| {
+                ui.label("Focus:");
+                ui.add(egui::DragValue::new(val).speed(1.0));
+            });
+        } else {
+            ui.label(
+                RichText::new("Focus: Not supported by backend")
+                    .small()
+                    .color(p.text_secondary),
+            );
+        }
+
         if any_supported {
             ui.add_space(8.0);
             if ui.button("Apply Sensor Controls").clicked() {
@@ -476,6 +508,8 @@ impl AppModule for CameraStudioModule {
                     brightness: self.brightness_draft,
                     contrast: self.contrast_draft,
                     exposure: self.exposure_draft,
+                    focus: self.focus_draft,
+                    autofocus: self.autofocus_draft.map(|b| if b { 1.0 } else { 0.0 }),
                 });
             }
         }

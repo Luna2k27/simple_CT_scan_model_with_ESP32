@@ -42,6 +42,8 @@ pub enum AppEvent {
         brightness: Option<f64>,
         contrast: Option<f64>,
         exposure: Option<f64>,
+        focus: Option<f64>,
+        autofocus: Option<f64>,
     },
     CameraStarted {
         device_id: String,
@@ -69,6 +71,21 @@ pub enum AppEvent {
     },
     StartScanSessionRequested,
     CaptureFrameRequested,
+    CaptureBackgroundReferenceRequested,
+    ClearBackgroundReferenceRequested,
+    CaptureAngleBurstRequested {
+        capture_index: usize,
+        commanded_angle_deg: f32,
+        actual_angle_deg: Option<f32>,
+    },
+    RetakeAngleRequested {
+        angle_deg: f32,
+    },
+    PauseAutomatedScanRequested,
+    ResumeAutomatedScanRequested,
+    ValidateScanDatasetRequested {
+        scan_dir: String,
+    },
     DeleteCapturedFrameRequested {
         frame_id: String,
     },
@@ -94,6 +111,9 @@ pub enum AppEvent {
     LoadScanModelRequested {
         scan_id: String,
     },
+    LoadPresetModelRequested {
+        preset_id: String,
+    },
     RefreshSerialPortsRequested,
     ConnectTurntableRequested {
         port: String,
@@ -109,6 +129,17 @@ pub enum AppEvent {
     SetTurntableRunningRequested {
         running: bool,
     },
+    SetTurntableRevDurationRequested {
+        rev_ms: u32,
+    },
+    MoveTurntableDegreesRequested {
+        delta_deg: f32,
+    },
+    PulseTurntableMsRequested {
+        ms: u32,
+    },
+    ZeroTurntablePositionRequested,
+    ExportModelRequested,
     HardwareConnected {
         port: String,
         baud_rate: u32,

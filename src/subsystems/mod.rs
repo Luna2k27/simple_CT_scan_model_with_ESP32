@@ -2,6 +2,7 @@ pub mod camera;
 pub mod export;
 pub mod hardware;
 pub mod ply_loader;
+pub mod presets;
 pub mod reconstruction;
 pub mod rendering;
 pub mod scanning;
@@ -12,6 +13,7 @@ use crate::core::module_interface::ModuleDescriptor;
 use camera::CameraSubsystem;
 use export::ExportSubsystem;
 use hardware::HardwareSubsystem;
+use presets::PresetsSubsystem;
 use reconstruction::ReconstructionSubsystem;
 use rendering::RenderingSubsystem;
 use scanning::ScanningSubsystem;
@@ -28,6 +30,7 @@ pub struct Subsystems {
     pub storage: StorageSubsystem,
     pub export: ExportSubsystem,
     pub hardware: HardwareSubsystem,
+    pub presets: PresetsSubsystem,
     pub registered_modules: Vec<ModuleDescriptor>,
 }
 
@@ -48,6 +51,7 @@ impl Subsystems {
             storage: StorageSubsystem::new(),
             export: ExportSubsystem::default(),
             hardware: HardwareSubsystem::new(),
+            presets: PresetsSubsystem::new(),
             registered_modules: Vec::new(),
         }
     }

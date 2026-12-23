@@ -14,6 +14,7 @@ pub struct AppConfig {
     pub logging: LoggingConfig,
     pub python: PythonConfig,
     pub hardware: HardwareConfig,
+    pub scanner: ScannerConfig,
     pub paths: PathsConfig,
 }
 
@@ -54,6 +55,19 @@ pub struct HardwareConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
+pub struct ScannerConfig {
+    pub rotation_range: f32,
+    pub angle_step: f32,
+    pub capture_frames: usize,
+    pub settle_time_ms: u64,
+    pub camera_resolution: [u32; 2],
+    pub auto_segmentation: bool,
+    pub reconstruction_method: String,
+    pub rev_duration_ms: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct PathsConfig {
     pub data_dir: String,
     pub scans_dir: String,
@@ -69,6 +83,7 @@ impl Default for AppConfig {
             logging: LoggingConfig::default(),
             python: PythonConfig::default(),
             hardware: HardwareConfig::default(),
+            scanner: ScannerConfig::default(),
             paths: PathsConfig::default(),
         }
     }
@@ -113,6 +128,21 @@ impl Default for HardwareConfig {
             default_baud_rate: 115200,
             auto_refresh_ports: false,
             connection_timeout_ms: 2000,
+        }
+    }
+}
+
+impl Default for ScannerConfig {
+    fn default() -> Self {
+        Self {
+            rotation_range: 360.0,
+            angle_step: 10.0,
+            capture_frames: 5,
+            settle_time_ms: 500,
+            camera_resolution: [1280, 720],
+            auto_segmentation: true,
+            reconstruction_method: "visual_hull".to_string(),
+            rev_duration_ms: 12_000,
         }
     }
 }

@@ -7,12 +7,13 @@ import threading
 from typing import TextIO
 
 from scanner_engine import PROTOCOL_VERSION, __version__
+from scanner_engine.calibration import CameraCalibration, default_calibration, save_calibration
 from scanner_engine.camera_manager import CameraSessionManager, discover_cameras
 from scanner_engine.protocol import EngineRequest, EngineResponse
-from scanner_engine.reconstruction_engine import ReconstructionManager
-from scanner_engine.scan_manager import ScanSessionManager
+from scanner_engine.reconstruction_engine import ReconstructionManager, export_3d_model
+from scanner_engine.scan_manager import ScanSessionManager, validate_turntable_dataset
 
-MILESTONE_6_COMMANDS = {"export_model"}
+MILESTONE_6_COMMANDS: set[str] = set()
 
 
 class WorkerRuntime:
@@ -134,6 +135,8 @@ class WorkerRuntime:
                     brightness=req.payload.get("brightness"),
                     contrast=req.payload.get("contrast"),
                     exposure=req.payload.get("exposure"),
+                    focus=req.payload.get("focus"),
+                    autofocus=req.payload.get("autofocus"),
                 )
                 return (
                     EngineResponse(
@@ -286,6 +289,8 @@ class WorkerRuntime:
             scan_id = req.payload.get("scan_id")
             mode = str(req.payload.get("mode", "manual_photogrammetry"))
             blur_threshold = float(req.payload.get("blur_threshold", 80.0))
+            scan_config = req.payload.get("scan_config")
+            overwrite = bool(req.payload.get("overwrite", False))
             if not isinstance(session_dir, str) or not session_dir or not isinstance(scan_id, str) or not scan_id:
                 return (
                     EngineResponse(
@@ -319,6 +324,8 @@ class WorkerRuntime:
                     mode=mode,
                     camera_info=self.camera.active_camera_info(),
                     blur_threshold=blur_threshold,
+                    scan_config=scan_config if isinstance(scan_config, dict) else None,
+                    overwrite=overwrite,
                 )
                 self.camera.rotation_tracker.reset()
                 return (
@@ -337,6 +344,219 @@ class WorkerRuntime:
                         event="error",
                         ok=False,
                         error={"code": "SCAN_SESSION_FAILED", "message": str(exc)},
+                    ),
+                    False,
+                )
+
+        if req.command == "capture_background_reference":
+            frame = self.camera.get_latest_bgr_frame()
+            if frame is None:
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={
+                            "code": "SCAN_BACKGROUND_FAILED",
+                            "message": "Start a camera before capturing an empty-turntable background reference.",
+                        },
+                    ),
+                    False,
+                )
+            info = self.scanner.segmenter.set_background_reference(frame)
+            return (
+                EngineResponse(
+                    id=req.id,
+                    event="background_reference_captured",
+                    ok=True,
+                    payload=info,
+                ),
+                False,
+            )
+
+        if req.command == "clear_background_reference":
+            self.scanner.segmenter.clear_background_reference()
+            return (
+                EngineResponse(
+                    id=req.id,
+                    event="background_reference_cleared",
+                    ok=True,
+                    payload={"has_background_reference": False},
+                ),
+                False,
+            )
+
+        if req.command == "capture_angle_burst":
+            commanded_angle = float(req.payload.get("commanded_angle_deg", 0.0))
+            capture_index = int(req.payload.get("capture_index", 0))
+            actual_angle = req.payload.get("actual_angle_deg")
+            burst_count = max(1, min(15, int(req.payload.get("capture_frames", 5))))
+            blur_threshold = req.payload.get("blur_threshold")
+            auto_segment = bool(req.payload.get("auto_segmentation", True))
+
+            frames = self.camera.capture_burst_bgr(count=burst_count, timeout_s=2.5)
+            if not frames:
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={
+                            "code": "SCAN_CAPTURE_FAILED",
+                            "message": "No live camera frame available for burst capture.",
+                        },
+                    ),
+                    False,
+                )
+            try:
+                captured = self.scanner.capture_angle_burst(
+                    bgr_frames=frames,
+                    commanded_angle_deg=commanded_angle,
+                    capture_index=capture_index,
+                    actual_angle_deg=float(actual_angle) if actual_angle is not None else None,
+                    blur_threshold=blur_threshold,
+                    target_bbox=self.camera.tracker.current_bbox(),
+                    auto_segment=auto_segment,
+                )
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="frame_captured",
+                        ok=True,
+                        payload=captured,
+                    ),
+                    False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={"code": "SCAN_CAPTURE_FAILED", "message": str(exc)},
+                    ),
+                    False,
+                )
+
+        if req.command == "validate_scan_dataset":
+            scan_dir = req.payload.get("scan_dir")
+            blur_threshold = float(req.payload.get("blur_threshold", 40.0))
+            if not isinstance(scan_dir, str) or not scan_dir:
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={
+                            "code": "SCAN_VALIDATION_FAILED",
+                            "message": "Missing required string field 'scan_dir'",
+                        },
+                    ),
+                    False,
+                )
+            try:
+                report = validate_turntable_dataset(scan_dir, blur_threshold=blur_threshold)
+                # Exclude bulky per-view metadata array from UI event payload.
+                summary = {k: v for k, v in report.items() if k != "views"}
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="scan_dataset_validated",
+                        ok=True,
+                        payload=summary,
+                    ),
+                    False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={"code": "SCAN_VALIDATION_FAILED", "message": str(exc)},
+                    ),
+                    False,
+                )
+
+        if req.command == "save_camera_calibration":
+            scan_dir = req.payload.get("scan_dir")
+            if not isinstance(scan_dir, str) or not scan_dir:
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={
+                            "code": "CALIBRATION_FAILED",
+                            "message": "Missing required string field 'scan_dir'",
+                        },
+                    ),
+                    False,
+                )
+            try:
+                cam_info = self.camera.active_camera_info() or {}
+                w = int(req.payload.get("image_width", cam_info.get("actual_width", 1280)))
+                h = int(req.payload.get("image_height", cam_info.get("actual_height", 720)))
+                fov = float(req.payload.get("horizontal_fov_deg", 60.0))
+                dist = float(req.payload.get("camera_distance_m", 0.45))
+                calib = default_calibration(
+                    width=w, height=h, horizontal_fov_deg=fov, camera_distance_m=dist
+                )
+                if "rotation_axis_u" in req.payload:
+                    calib.rotation_axis_u = float(req.payload["rotation_axis_u"])
+                if "camera_elevation_deg" in req.payload:
+                    calib.camera_elevation_deg = float(req.payload["camera_elevation_deg"])
+                if "rotation_direction" in req.payload:
+                    calib.rotation_direction = 1 if int(req.payload["rotation_direction"]) >= 0 else -1
+                if isinstance(req.payload.get("calibration_data"), dict):
+                    calib = CameraCalibration.from_dict(req.payload["calibration_data"])
+                saved = save_calibration(
+                    calib, Path(scan_dir) / "metadata" / "camera_calibration.json"
+                )
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="calibration_saved",
+                        ok=True,
+                        payload={"path": str(saved), "calibration": calib.to_dict()},
+                    ),
+                    False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={"code": "CALIBRATION_FAILED", "message": str(exc)},
+                    ),
+                    False,
+                )
+
+        if req.command == "export_model":
+            try:
+                res = export_3d_model(
+                    source_mesh_path=req.payload.get("mesh_path"),
+                    source_point_cloud_path=req.payload.get("point_cloud_path"),
+                    output_path=str(req.payload["output_path"]),
+                    export_format=str(req.payload["format"]),
+                )
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="model_exported",
+                        ok=True,
+                        payload=res,
+                    ),
+                    False,
+                )
+            except Exception as exc:  # noqa: BLE001
+                return (
+                    EngineResponse(
+                        id=req.id,
+                        event="error",
+                        ok=False,
+                        error={"code": "EXPORT_FAILED", "message": str(exc)},
                     ),
                     False,
                 )

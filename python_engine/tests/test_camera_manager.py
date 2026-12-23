@@ -14,6 +14,7 @@ from scanner_engine.camera_manager import (  # noqa: E402
     FRAME_HEADER,
     CameraDescriptor,
     parse_device_id,
+    select_sharpest_frame,
 )
 from scanner_engine.worker import run_worker  # noqa: E402
 
@@ -83,6 +84,23 @@ class CameraManagerTests(unittest.TestCase):
         self.assertEqual(len(packed), 12)
         w, h, nbytes = FRAME_HEADER.unpack(packed)
         self.assertEqual((w, h, nbytes), (1280, 720, 1280 * 720 * 3))
+
+    def test_select_sharpest_frame_picks_crisp_image(self) -> None:
+        import cv2
+        import numpy as np
+
+        sharp = np.zeros((160, 160, 3), dtype=np.uint8)
+        for y in range(20, 140, 12):
+            for x in range(20, 140, 12):
+                if ((x + y) // 12) % 2 == 0:
+                    sharp[y : y + 12, x : x + 12] = 255
+        blurry = cv2.GaussianBlur(sharp, (15, 15), 5.0)
+        very_blurry = cv2.GaussianBlur(sharp, (25, 25), 9.0)
+
+        best, best_score, scores = select_sharpest_frame([very_blurry, sharp, blurry])
+        self.assertEqual(len(scores), 3)
+        self.assertEqual(best_score, max(scores))
+        self.assertTrue(np.array_equal(best, sharp))
 
 
 if __name__ == "__main__":

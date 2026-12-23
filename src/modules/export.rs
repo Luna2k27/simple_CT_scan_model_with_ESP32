@@ -1,8 +1,12 @@
 use egui::{CornerRadius, Margin, RichText, Stroke};
 
-use crate::core::module_interface::{AppModule, ModuleContext};
+use crate::core::app_state::PythonEngineStatus;
+use crate::core::events::AppEvent;
+use crate::core::module_interface::{AppModule, ModuleContext, ModuleStatus};
 use crate::core::navigation::{module_ids, ModuleSection};
 use crate::subsystems::export::ExportFormat;
+use crate::ui::components::error_state::error_state;
+use crate::ui::components::loading_state::loading_state;
 use crate::ui::components::panel_header::panel_header;
 use crate::ui::components::status_badge::{status_badge, BadgeTone};
 use crate::ui::theme::ThemePalette;
@@ -31,14 +35,20 @@ impl AppModule for ExportModule {
         "Export reconstructed point clouds and meshes to PLY, OBJ, STL, GLB, or GLTF."
     }
 
+    fn status(&self) -> ModuleStatus {
+        ModuleStatus::Active
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut ModuleContext<'_>) {
         let p = ThemePalette::from_ui(ui);
-        panel_header(
-            ui,
-            self.title(),
-            self.description(),
-            Some(("Milestone 6 Target", BadgeTone::Neutral)),
-        );
+        let badge = if ctx.subsystems.export.in_progress {
+            ("Exporting...", BadgeTone::Accent)
+        } else if ctx.subsystems.rendering.loaded_model.is_some() {
+            ("Model Ready", BadgeTone::Success)
+        } else {
+            ("No Model Loaded", BadgeTone::Neutral)
+        };
+        panel_header(ui, self.title(), self.description(), Some(badge));
 
         egui::Frame::new()
             .fill(p.bg_sidebar)
@@ -84,11 +94,36 @@ impl AppModule for ExportModule {
                     });
 
                 ui.add_space(12.0);
-                let has_model = ctx.state.current_project.loaded_model.is_some();
-                ui.add_enabled(has_model, egui::Button::new("Export Model"))
+                let has_model = ctx.subsystems.rendering.loaded_model.is_some();
+                let engine_ready = matches!(ctx.state.python_status, PythonEngineStatus::Ready { .. });
+                let can_export = has_model && engine_ready && !ctx.subsystems.export.in_progress;
+                if ui
+                    .add_enabled(can_export, egui::Button::new("Export Model"))
                     .on_disabled_hover_text(
-                        "Generate or load a 3D model first (Milestone 4-6).",
+                        "Reconstruct or load a 3D model in 3D Viewer first and ensure Python engine is ready.",
+                    )
+                    .clicked()
+                {
+                    ctx.events.publish(AppEvent::ExportModelRequested);
+                }
+
+                if ctx.subsystems.export.in_progress {
+                    ui.add_space(8.0);
+                    loading_state(ui, "Exporting and validating 3D model on disk...", None);
+                }
+                if let Some(err) = &ctx.subsystems.export.last_error {
+                    ui.add_space(8.0);
+                    error_state(ui, "Export Failed", err);
+                }
+                if let Some(path) = &ctx.subsystems.export.last_exported_path {
+                    ui.add_space(8.0);
+                    let bytes = ctx.subsystems.export.last_exported_bytes.unwrap_or(0);
+                    ui.label(
+                        RichText::new(format!("Last export verified: {path} ({bytes} bytes)"))
+                            .small()
+                            .color(p.success),
                     );
+                }
             });
     }
 

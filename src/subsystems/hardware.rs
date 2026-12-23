@@ -9,6 +9,10 @@ pub const TURNTABLE_MIN_SPEED_PCT: f32 = 0.0;
 pub const TURNTABLE_MAX_SPEED_PCT: f32 = 100.0;
 pub const TURNTABLE_DEFAULT_SPEED_PCT: f32 = 50.0;
 pub const TURNTABLE_DEFAULT_BAUD: u32 = 115_200;
+pub const TURNTABLE_DEFAULT_REV_MS: u32 = 12_000;
+pub const TURNTABLE_MIN_REV_MS: u32 = 500;
+pub const TURNTABLE_MAX_REV_MS: u32 = 120_000;
+pub const TURNTABLE_DEFAULT_MOVE_TIMEOUT_MS: u64 = 20_000;
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -30,6 +34,17 @@ pub struct HardwareSubsystem {
     pub turntable_speed_pct: f32,
     pub turntable_direction: i8,
     pub turntable_running: bool,
+    /// Calibrated milliseconds for a full 360° revolution at the configured scan speed
+    /// (used for open-loop timed-pulse incremental moves on Grove A3-A2 rotary motor).
+    pub rev_duration_ms: u32,
+    /// Estimated current angular position reported/tracked by YOLO UNO (degrees in [0, 360)).
+    pub current_angle_deg: f32,
+    /// True while waiting for `DONE` acknowledgement after `MOVE_DEG` / `PULSE`.
+    pub is_moving: bool,
+    pub move_started_at: Option<Instant>,
+    pub move_timeout_ms: u64,
+    /// Set to true when a `DONE` line arrives; consumed by the automated scan scheduler.
+    pub move_done_flag: bool,
     pub last_response: Option<String>,
     pub last_discovery_error: Option<String>,
     pub last_error: Option<String>,
@@ -55,6 +70,12 @@ impl HardwareSubsystem {
             turntable_speed_pct: TURNTABLE_DEFAULT_SPEED_PCT,
             turntable_direction: 1,
             turntable_running: true,
+            rev_duration_ms: TURNTABLE_DEFAULT_REV_MS,
+            current_angle_deg: 0.0,
+            is_moving: false,
+            move_started_at: None,
+            move_timeout_ms: TURNTABLE_DEFAULT_MOVE_TIMEOUT_MS,
+            move_done_flag: false,
             last_response: None,
             last_discovery_error: None,
             last_error: None,
@@ -143,16 +164,21 @@ impl HardwareSubsystem {
         self.last_error = None;
         self.rx_buffer.clear();
 
-        // Sync initial direction and PWM speed to the controller immediately.
+        // Sync initial direction, calibration, and PWM state to the controller immediately.
         let dir = self.turntable_direction;
         let speed = self.turntable_speed_pct;
         let running = self.turntable_running;
+        let rev_ms = self.rev_duration_ms;
         self.send_raw_command(&format_direction_command(dir))?;
+        self.send_raw_command(&format_cal_rev_command(rev_ms))?;
         if running && speed > 0.5 {
             self.send_raw_command(&format_speed_command(speed))?;
         } else {
             self.send_raw_command("STOP\n")?;
         }
+        self.is_moving = false;
+        self.move_started_at = None;
+        self.move_done_flag = false;
         self.last_sent_speed_pct = speed;
         self.last_speed_send_at = Some(Instant::now());
         Ok(())
@@ -162,6 +188,94 @@ impl HardwareSubsystem {
         self.port_handle = None;
         self.connected_port = None;
         self.rx_buffer.clear();
+        self.is_moving = false;
+        self.move_started_at = None;
+        self.move_done_flag = false;
+    }
+
+    pub fn set_rev_duration_ms(&mut self, rev_ms: u32) -> Result<(), AppError> {
+        let clamped = rev_ms.clamp(TURNTABLE_MIN_REV_MS, TURNTABLE_MAX_REV_MS);
+        self.rev_duration_ms = clamped;
+        if !self.is_connected() {
+            return Ok(());
+        }
+        self.send_raw_command(&format_cal_rev_command(clamped))
+    }
+
+    /// Commands an open-loop timed-pulse incremental rotation on Grove A3-A2 (`MOVE_DEG <deg>`).
+    pub fn move_degrees(&mut self, delta_deg: f32) -> Result<(), AppError> {
+        if !self.is_connected() {
+            return Err(AppError::SerialError(
+                "Turntable controller is not connected".to_string(),
+            ));
+        }
+        let clamped_deg = delta_deg.clamp(-360.0, 360.0);
+        // Ensure calibrated speed and rev_duration_ms are synced before stepping.
+        self.send_raw_command(&format_cal_rev_command(self.rev_duration_ms))?;
+        let speed = if self.turntable_speed_pct <= 0.5 {
+            TURNTABLE_DEFAULT_SPEED_PCT
+        } else {
+            self.turntable_speed_pct
+        };
+        self.turntable_speed_pct = speed;
+        let expected_ms = ((clamped_deg.abs() / 360.0) * self.rev_duration_ms as f32).round() as u64;
+        self.move_timeout_ms = (expected_ms + 8_000).max(10_000);
+        self.move_done_flag = false;
+        self.is_moving = true;
+        self.move_started_at = Some(Instant::now());
+        self.turntable_running = false;
+        self.send_raw_command(&format_move_deg_command(clamped_deg))
+    }
+
+    /// Runs a calibration pulse for `ms` milliseconds and stops automatically (`PULSE <ms>`).
+    pub fn pulse_ms(&mut self, ms: u32) -> Result<(), AppError> {
+        if !self.is_connected() {
+            return Err(AppError::SerialError(
+                "Turntable controller is not connected".to_string(),
+            ));
+        }
+        let clamped = ms.clamp(10, 60_000);
+        self.move_timeout_ms = (clamped as u64 + 8_000).max(10_000);
+        self.move_done_flag = false;
+        self.is_moving = true;
+        self.move_started_at = Some(Instant::now());
+        self.turntable_running = false;
+        self.send_raw_command(&format!("PULSE {clamped}\n"))
+    }
+
+    pub fn zero_position(&mut self) -> Result<(), AppError> {
+        self.current_angle_deg = 0.0;
+        if !self.is_connected() {
+            return Ok(());
+        }
+        self.send_raw_command("ZERO\n")
+    }
+
+    pub fn take_move_done(&mut self) -> bool {
+        let done = self.move_done_flag;
+        self.move_done_flag = false;
+        done
+    }
+
+    /// Checks whether an active `MOVE_DEG` / `PULSE` exceeded its completion timeout.
+    pub fn check_move_timeout(&mut self) -> Option<String> {
+        if !self.is_moving {
+            return None;
+        }
+        let started = self.move_started_at?;
+        if started.elapsed() >= Duration::from_millis(self.move_timeout_ms) {
+            self.is_moving = false;
+            self.move_started_at = None;
+            self.move_done_flag = false;
+            let _ = self.send_raw_command("STOP\n");
+            let msg = format!(
+                "Motor movement timeout after {} ms (no DONE acknowledgement from YOLO UNO). Verify updated stepper.ino is flashed.",
+                self.move_timeout_ms
+            );
+            self.last_error = Some(msg.clone());
+            return Some(msg);
+        }
+        None
     }
 
     pub fn set_speed_percent(&mut self, speed_pct: f32, force: bool) -> Result<(), AppError> {
@@ -238,6 +352,7 @@ impl HardwareSubsystem {
                     let line = self.rx_buffer[..pos].trim().to_string();
                     self.rx_buffer.drain(..=pos);
                     if !line.is_empty() {
+                        self.process_mcu_line(&line);
                         latest = Some(line);
                     }
                 }
@@ -256,6 +371,23 @@ impl HardwareSubsystem {
                 self.disconnect();
                 None
             }
+        }
+    }
+
+    fn process_mcu_line(&mut self, line: &str) {
+        if let Some(pos_deg) = parse_key_f32(line, "POS_DEG=") {
+            self.current_angle_deg = pos_deg;
+        }
+        if line.starts_with("DONE") {
+            self.is_moving = false;
+            self.move_started_at = None;
+            self.move_done_flag = true;
+            self.turntable_running = false;
+            self.last_error = None;
+        } else if line.starts_with("ERR") {
+            self.is_moving = false;
+            self.move_started_at = None;
+            self.last_error = Some(format!("MCU error: {line}"));
         }
     }
 
@@ -316,6 +448,27 @@ pub fn format_direction_command(direction: i8) -> String {
     }
 }
 
+pub fn format_cal_rev_command(rev_ms: u32) -> String {
+    let clamped = rev_ms.clamp(TURNTABLE_MIN_REV_MS, TURNTABLE_MAX_REV_MS);
+    format!("CAL_REV_MS {clamped}\n")
+}
+
+pub fn format_move_deg_command(delta_deg: f32) -> String {
+    let clamped = if delta_deg.is_finite() {
+        delta_deg.clamp(-360.0, 360.0)
+    } else {
+        0.0
+    };
+    format!("MOVE_DEG {clamped:.2}\n")
+}
+
+pub fn parse_key_f32(line: &str, key: &str) -> Option<f32> {
+    let idx = line.find(key)?;
+    let rest = &line[idx + key.len()..];
+    let token = rest.split_whitespace().next()?;
+    token.parse::<f32>().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +483,22 @@ mod tests {
         assert_eq!(format_speed_command(65.4), "SPEED 65\n");
         assert_eq!(format_direction_command(1), "DIR 1\n");
         assert_eq!(format_direction_command(-1), "DIR -1\n");
+        assert_eq!(format_cal_rev_command(12000), "CAL_REV_MS 12000\n");
+        assert_eq!(format_cal_rev_command(100), "CAL_REV_MS 500\n");
+        assert_eq!(format_move_deg_command(10.0), "MOVE_DEG 10.00\n");
+        assert_eq!(format_move_deg_command(-15.5), "MOVE_DEG -15.50\n");
+    }
+
+    #[test]
+    fn parses_done_ack_and_updates_position() {
+        let mut hw = HardwareSubsystem::new();
+        hw.is_moving = true;
+        hw.move_started_at = Some(Instant::now());
+        hw.process_mcu_line("DONE POS_DEG=30.00 MOVED_DEG=10.00 MS=333");
+        assert!(!hw.is_moving);
+        assert!(hw.take_move_done());
+        assert!(!hw.take_move_done());
+        assert!((hw.current_angle_deg - 30.0).abs() < 1e-3);
     }
 
     #[test]

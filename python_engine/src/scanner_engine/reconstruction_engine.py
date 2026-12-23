@@ -345,6 +345,27 @@ class ReconstructionManager:
         t0 = time.monotonic()
         staging_tmp: tempfile.TemporaryDirectory[str] | None = None
         try:
+            if pipeline == "visual_hull":
+                from scanner_engine.visual_hull import reconstruct_visual_hull
+
+                report = reconstruct_visual_hull(
+                    scan_dir=scan_dir,
+                    scan_id=scan_id,
+                    emit_progress=lambda idx, name, msg, prog, reg, tot: self._emit_progress(
+                        req_id, idx, name, msg, prog, reg, tot
+                    ),
+                    check_cancelled=self._check_cancelled,
+                )
+                self._emit_event(
+                    EngineResponse(
+                        id=req_id,
+                        event="reconstruction_completed",
+                        ok=True,
+                        payload=report,
+                    )
+                )
+                return
+
             if pipeline == "polyhedron":
                 from scanner_engine.polyhedron_reconstructor import (
                     reconstruct_multicolor_polyhedron,
@@ -629,3 +650,94 @@ class ReconstructionManager:
                 staging_tmp.cleanup()
             with self._lock:
                 self._active_scan_id = None
+
+
+def export_3d_model(
+    source_mesh_path: str | Path | None,
+    source_point_cloud_path: str | Path | None,
+    output_path: str | Path,
+    export_format: str,
+) -> dict[str, Any]:
+    """Exports a reconstructed mesh or point cloud to PLY, OBJ, STL, GLB, or GLTF via Open3D."""
+    import open3d as o3d
+
+    fmt = export_format.strip().lower().lstrip(".")
+    if fmt not in {"ply", "obj", "stl", "glb", "gltf"}:
+        raise ValueError(f"Unsupported export format '{export_format}'")
+
+    dest = Path(output_path)
+    if dest.suffix.lower() != f".{fmt}":
+        dest = dest.with_suffix(f".{fmt}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+
+    mesh_src = Path(source_mesh_path) if source_mesh_path else None
+    pc_src = Path(source_point_cloud_path) if source_point_cloud_path else None
+    has_mesh = mesh_src is not None and mesh_src.is_file()
+    has_pc = pc_src is not None and pc_src.is_file()
+
+    if not has_mesh and not has_pc:
+        raise RuntimeError("No reconstructed mesh or point cloud file exists to export.")
+    if fmt != "ply" and not has_mesh:
+        raise RuntimeError(
+            f"Format '.{fmt}' requires a triangle mesh; only a point cloud is available (export as PLY instead)."
+        )
+
+    # Stage through ASCII temp dir so Open3D C++ I/O handles non-ASCII Windows paths safely.
+    with tempfile.TemporaryDirectory(prefix="scanner_export_") as tmp_dir:
+        tmp = Path(tmp_dir)
+        tmp_out = tmp / f"export.{fmt}"
+        exported_kind = "mesh"
+
+        if has_mesh:
+            assert mesh_src is not None
+            tmp_in = tmp / f"in_mesh{mesh_src.suffix}"
+            shutil.copy2(mesh_src, tmp_in)
+            mesh = o3d.io.read_triangle_mesh(str(tmp_in))
+            if len(mesh.triangles) > 0:
+                if fmt == "stl" and not mesh.has_triangle_normals():
+                    mesh.compute_triangle_normals()
+                ok = bool(o3d.io.write_triangle_mesh(str(tmp_out), mesh))
+                if not ok:
+                    raise RuntimeError(f"Open3D failed to write '.{fmt}' mesh.")
+            elif fmt == "ply" and has_pc:
+                assert pc_src is not None
+                tmp_pc_in = tmp / f"in_pc{pc_src.suffix}"
+                shutil.copy2(pc_src, tmp_pc_in)
+                pcd = o3d.io.read_point_cloud(str(tmp_pc_in))
+                ok = bool(o3d.io.write_point_cloud(str(tmp_out), pcd, write_ascii=False))
+                exported_kind = "point_cloud"
+                if not ok:
+                    raise RuntimeError("Open3D failed to write PLY point cloud.")
+            else:
+                raise RuntimeError("Source mesh contains 0 triangles.")
+        else:
+            assert pc_src is not None
+            tmp_pc_in = tmp / f"in_pc{pc_src.suffix}"
+            shutil.copy2(pc_src, tmp_pc_in)
+            pcd = o3d.io.read_point_cloud(str(tmp_pc_in))
+            ok = bool(o3d.io.write_point_cloud(str(tmp_out), pcd, write_ascii=False))
+            exported_kind = "point_cloud"
+            if not ok:
+                raise RuntimeError("Open3D failed to write PLY point cloud.")
+
+        if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            raise RuntimeError(f"Export validation failed: empty output file for '.{fmt}'.")
+
+        shutil.copy2(tmp_out, dest)
+        # Copy companion .bin/.mtl files if Open3D emitted them (e.g. GLTF / OBJ).
+        for companion in tmp.iterdir():
+            if companion.name == tmp_out.name or companion.name.startswith("in_"):
+                continue
+            if companion.is_file():
+                shutil.copy2(companion, dest.parent / companion.name)
+
+    size_bytes = dest.stat().st_size
+    if size_bytes == 0:
+        raise RuntimeError(f"Exported file '{dest}' is empty.")
+
+    return {
+        "output_path": str(dest),
+        "format": fmt,
+        "kind": exported_kind,
+        "bytes": int(size_bytes),
+    }

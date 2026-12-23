@@ -11,7 +11,9 @@ use crate::core::navigation::{module_ids, ModuleSection};
 use crate::subsystems::reconstruction::{
     MeshMethod, ReconstructionPipeline, ReconstructionStage,
 };
-use crate::subsystems::scanning::{load_ppm_thumbnail, ScanMode, ScanSessionStatus};
+use crate::subsystems::scanning::{
+    load_ppm_thumbnail, AutoTurntableState, ScanMode, ScanSessionStatus,
+};
 use crate::ui::components::camera_view::{
     render_expanded_camera_modal, render_interactive_camera_image,
 };
@@ -244,9 +246,30 @@ impl AppModule for ScannerModule {
                             .clone()
                             .unwrap_or_else(|| "scan".to_string());
 
+                        let auto_turntable =
+                            ctx.subsystems.scanning.selected_mode == ScanMode::AutomatedTurntable;
+                        let is_turntable_running =
+                            ctx.subsystems.scanning.is_automated_turntable_running();
+
                         ui.horizontal_wrapped(|ui| {
-                            let cap_enabled =
-                                cam_connected && !ctx.subsystems.scanning.capture_in_flight;
+                            if auto_turntable {
+                                if is_turntable_running {
+                                    if ui.button("Pause Automated Scan").clicked() {
+                                        ctx.events.publish(AppEvent::PauseAutomatedScanRequested);
+                                    }
+                                } else if matches!(
+                                    ctx.subsystems.scanning.turntable_state,
+                                    AutoTurntableState::Paused { .. }
+                                ) {
+                                    if ui.button("Resume Automated Scan").clicked() {
+                                        ctx.events.publish(AppEvent::ResumeAutomatedScanRequested);
+                                    }
+                                }
+                            }
+
+                            let cap_enabled = cam_connected
+                                && !ctx.subsystems.scanning.capture_in_flight
+                                && !is_turntable_running;
                             let cap_btn = egui::Button::new(
                                 RichText::new("Capture Frame (Space)")
                                     .strong()
@@ -328,6 +351,76 @@ impl AppModule for ScannerModule {
                         let progress = (frame_count as f32 / target as f32).min(1.0);
                         ui.add(egui::ProgressBar::new(progress).desired_height(6.0));
 
+                        match &ctx.subsystems.scanning.turntable_state {
+                            AutoTurntableState::WaitingMotorMove {
+                                step_index,
+                                target_angle_deg,
+                            } => {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Automated Scan: Rotating turntable to {:.0}° (position {}/{}) — waiting for YOLO UNO DONE...",
+                                        target_angle_deg,
+                                        step_index + 1,
+                                        target
+                                    ))
+                                    .small()
+                                    .color(p.accent),
+                                );
+                            }
+                            AutoTurntableState::Settling {
+                                step_index,
+                                target_angle_deg,
+                                capture_at,
+                            } => {
+                                let rem_ms = capture_at
+                                    .saturating_duration_since(Instant::now())
+                                    .as_millis();
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Automated Scan: Settling at {:.0}° (position {}/{}) — capturing sharpest burst in {} ms...",
+                                        target_angle_deg,
+                                        step_index + 1,
+                                        target,
+                                        rem_ms
+                                    ))
+                                    .small()
+                                    .color(p.accent),
+                                );
+                            }
+                            AutoTurntableState::Capturing {
+                                step_index,
+                                target_angle_deg,
+                            } => {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Automated Scan: Capturing burst & segmenting mask at {:.0}° ({}/{})...",
+                                        target_angle_deg,
+                                        step_index + 1,
+                                        target
+                                    ))
+                                    .small()
+                                    .color(p.success),
+                                );
+                            }
+                            AutoTurntableState::Paused { step_index, reason } => {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Automated Scan paused at position {}/{}: {}",
+                                        step_index + 1,
+                                        target,
+                                        reason
+                                    ))
+                                    .small()
+                                    .color(p.warning),
+                                );
+                            }
+                            AutoTurntableState::Idle => {}
+                        }
+
                         if ctx.subsystems.scanning.auto_capture_running {
                             let target_lost = ctx.subsystems.camera.target_lock.enabled
                                 && ctx.subsystems.camera.target_lock.locked
@@ -395,6 +488,25 @@ impl AppModule for ScannerModule {
                                     .small()
                                     .color(p.text_secondary),
                                 );
+                                if let Some(val) = &ctx.subsystems.scanning.validation_report {
+                                    let val_color = if val.ready_for_reconstruction {
+                                        p.success
+                                    } else {
+                                        p.warning
+                                    };
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Validation: {}/{} positions | {} valid masks | {} missing | {} blurry",
+                                            val.captured_count,
+                                            val.expected_count,
+                                            val.valid_mask_count,
+                                            val.missing_angles.len(),
+                                            val.blurry_angles.len()
+                                        ))
+                                        .small()
+                                        .color(val_color),
+                                    );
+                                }
                             });
 
                             ui.with_layout(
@@ -742,6 +854,27 @@ impl AppModule for ScannerModule {
                                                                 .monospace()
                                                                 .strong(),
                                                         );
+                                                        if let Some(ang) = frame.commanded_angle_deg {
+                                                            status_badge(
+                                                                ui,
+                                                                &format!("{ang:.0}°"),
+                                                                BadgeTone::Accent,
+                                                            );
+                                                        }
+                                                        if let Some(seg) = &frame.segmentation_status {
+                                                            let seg_tone = if seg == "valid" {
+                                                                BadgeTone::Success
+                                                            } else if seg == "invalid" {
+                                                                BadgeTone::Error
+                                                            } else {
+                                                                BadgeTone::Neutral
+                                                            };
+                                                            status_badge(
+                                                                ui,
+                                                                &format!("Mask: {seg}"),
+                                                                seg_tone,
+                                                            );
+                                                        }
                                                         let (grade_lbl, grade_tone) =
                                                             match frame.quality_grade.as_str() {
                                                                 "good" => {
@@ -853,6 +986,110 @@ impl AppModule for ScannerModule {
                     .range(10.0..=300.0),
             );
         });
+
+        ui.add_space(10.0);
+        ui.separator();
+        ui.add_space(6.0);
+        ui.label(RichText::new("Automated 360° Turntable").strong());
+        ui.add_space(4.0);
+        ui.add_enabled_ui(!session_active, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Rotation Range (°):");
+                ui.add(
+                    egui::DragValue::new(&mut ctx.subsystems.scanning.rotation_range_deg)
+                        .speed(5.0)
+                        .range(30.0..=360.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Angle Step (°):");
+                ui.add(
+                    egui::DragValue::new(&mut ctx.subsystems.scanning.angle_step_deg)
+                        .speed(1.0)
+                        .range(2.0..=90.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Burst Frames / Pos:");
+                ui.add(
+                    egui::DragValue::new(&mut ctx.subsystems.scanning.capture_burst_frames)
+                        .range(1..=15),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.label("Settle Time (ms):");
+                ui.add(
+                    egui::DragValue::new(&mut ctx.subsystems.scanning.settle_time_ms)
+                        .speed(50.0)
+                        .range(0..=5000),
+                );
+            });
+            ui.checkbox(
+                &mut ctx.subsystems.scanning.auto_segmentation,
+                "Auto Silhouette Segmentation",
+            );
+        });
+        let planned_count = ctx.subsystems.scanning.planned_angles().len();
+        ui.label(
+            RichText::new(format!(
+                "Planned positions: {planned_count} (0°..{:.0}° in {:.0}° steps, side views only)",
+                (planned_count.saturating_sub(1) as f32) * ctx.subsystems.scanning.angle_step_deg,
+                ctx.subsystems.scanning.angle_step_deg
+            ))
+            .small()
+            .color(p.text_secondary),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let cam_ok = ctx.state.camera_status.is_connected();
+            if ui
+                .add_enabled(cam_ok, egui::Button::new("Capture Empty Background"))
+                .on_hover_text(
+                    "Capture an image of the empty turntable before placing your object for sharpest silhouette masks.",
+                )
+                .clicked()
+            {
+                ctx.events
+                    .publish(AppEvent::CaptureBackgroundReferenceRequested);
+            }
+            if ctx.subsystems.scanning.has_background_reference
+                && ui.small_button("Clear BG").clicked()
+            {
+                ctx.events
+                    .publish(AppEvent::ClearBackgroundReferenceRequested);
+            }
+        });
+        if ctx.subsystems.scanning.has_background_reference {
+            status_badge(ui, "Background Ref Active", BadgeTone::Success);
+        }
+        if let Some(dir) = ctx.subsystems.scanning.active_session_dir.clone() {
+            ui.add_space(4.0);
+            if ui.small_button("Validate Current Dataset").clicked() {
+                ctx.events.publish(AppEvent::ValidateScanDatasetRequested {
+                    scan_dir: dir.display().to_string(),
+                });
+            }
+        }
+        if let Some(val) = ctx.subsystems.scanning.validation_report.clone() {
+            if !val.missing_angles.is_empty() && session_active {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Retake Missing Angles:")
+                        .small()
+                        .strong()
+                        .color(p.warning),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    for &ang in val.missing_angles.iter().take(6) {
+                        if ui.small_button(format!("Retake {ang:.0}°")).clicked() {
+                            ctx.events.publish(AppEvent::RetakeAngleRequested {
+                                angle_deg: ang as f32,
+                            });
+                        }
+                    }
+                });
+            }
+        }
 
         ui.add_space(12.0);
         ui.separator();
@@ -968,10 +1205,7 @@ impl AppModule for ScannerModule {
         egui::ComboBox::from_label("Pipeline")
             .selected_text(ctx.subsystems.reconstruction.pipeline.label())
             .show_ui(ui, |ui| {
-                for pipe in [
-                    ReconstructionPipeline::StandardColmap,
-                    ReconstructionPipeline::MulticolorPolyhedron,
-                ] {
+                for pipe in ReconstructionPipeline::ALL {
                     ui.selectable_value(
                         &mut ctx.subsystems.reconstruction.pipeline,
                         pipe,

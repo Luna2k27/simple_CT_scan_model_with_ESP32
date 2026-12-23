@@ -6,6 +6,7 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanMode {
+    AutomatedTurntable,
     ManualPhotogrammetry,
     AutoInterval,
     LaserTriangulation,
@@ -13,7 +14,8 @@ pub enum ScanMode {
 }
 
 impl ScanMode {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
+        Self::AutomatedTurntable,
         Self::ManualPhotogrammetry,
         Self::AutoInterval,
         Self::LaserTriangulation,
@@ -22,6 +24,7 @@ impl ScanMode {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::AutomatedTurntable => "Automated 360° Turntable (36 views)",
             Self::ManualPhotogrammetry => "Manual Photogrammetry",
             Self::AutoInterval => "Automatic Interval Capture",
             Self::LaserTriangulation => "Laser Triangulation (Future)",
@@ -31,6 +34,7 @@ impl ScanMode {
 
     pub fn protocol_name(self) -> &'static str {
         match self {
+            Self::AutomatedTurntable => "automated_turntable",
             Self::ManualPhotogrammetry => "manual_photogrammetry",
             Self::AutoInterval => "auto_interval",
             Self::LaserTriangulation => "laser_triangulation",
@@ -43,7 +47,10 @@ impl ScanMode {
     }
 
     pub fn is_implemented(self) -> bool {
-        matches!(self, Self::ManualPhotogrammetry | Self::AutoInterval)
+        matches!(
+            self,
+            Self::AutomatedTurntable | Self::ManualPhotogrammetry | Self::AutoInterval
+        )
     }
 }
 
@@ -64,6 +71,57 @@ pub struct CapturedFrameInfo {
     pub quality_grade: String,
     #[serde(default)]
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub commanded_angle_deg: Option<f64>,
+    #[serde(default)]
+    pub actual_angle_deg: Option<f64>,
+    #[serde(default)]
+    pub segmentation_status: Option<String>,
+    #[serde(default)]
+    pub mask_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[allow(dead_code)]
+pub struct DatasetValidationReport {
+    pub scan_dir: String,
+    pub expected_count: usize,
+    pub captured_count: usize,
+    pub valid_mask_count: usize,
+    #[serde(default)]
+    pub missing_angles: Vec<f64>,
+    #[serde(default)]
+    pub blurry_angles: Vec<f64>,
+    #[serde(default)]
+    pub invalid_mask_angles: Vec<f64>,
+    pub complete: bool,
+    pub ready_for_visual_hull: bool,
+    pub ready_for_reconstruction: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// Synchronized state machine for single-axis automated 360° turntable scanning.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AutoTurntableState {
+    Idle,
+    WaitingMotorMove {
+        step_index: usize,
+        target_angle_deg: f32,
+    },
+    Settling {
+        step_index: usize,
+        target_angle_deg: f32,
+        capture_at: Instant,
+    },
+    Capturing {
+        step_index: usize,
+        target_angle_deg: f32,
+    },
+    Paused {
+        step_index: usize,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -86,6 +144,16 @@ pub struct ScanningSubsystem {
     pub interval_seconds: f32,
     pub target_frames: usize,
     pub blur_threshold: f32,
+    // Automated 360° single-axis turntable configuration
+    pub rotation_range_deg: f32,
+    pub angle_step_deg: f32,
+    pub capture_burst_frames: usize,
+    pub settle_time_ms: u64,
+    pub auto_segmentation: bool,
+    pub has_background_reference: bool,
+    pub turntable_schedule: Vec<f32>,
+    pub turntable_state: AutoTurntableState,
+    pub validation_report: Option<DatasetValidationReport>,
     pub status: ScanSessionStatus,
     pub active_scan_id: Option<String>,
     pub active_session_dir: Option<PathBuf>,
@@ -104,6 +172,15 @@ impl Default for ScanningSubsystem {
             interval_seconds: 2.5,
             target_frames: 24,
             blur_threshold: 80.0,
+            rotation_range_deg: 360.0,
+            angle_step_deg: 10.0,
+            capture_burst_frames: 5,
+            settle_time_ms: 500,
+            auto_segmentation: true,
+            has_background_reference: false,
+            turntable_schedule: Vec::new(),
+            turntable_state: AutoTurntableState::Idle,
+            validation_report: None,
             status: ScanSessionStatus::Idle,
             active_scan_id: None,
             active_session_dir: None,
@@ -120,6 +197,19 @@ impl Default for ScanningSubsystem {
 impl ScanningSubsystem {
     pub fn is_active(&self) -> bool {
         matches!(self.status, ScanSessionStatus::Active)
+    }
+
+    pub fn is_automated_turntable_running(&self) -> bool {
+        matches!(
+            self.turntable_state,
+            AutoTurntableState::WaitingMotorMove { .. }
+                | AutoTurntableState::Settling { .. }
+                | AutoTurntableState::Capturing { .. }
+        )
+    }
+
+    pub fn planned_angles(&self) -> Vec<f32> {
+        generate_angle_sequence(self.rotation_range_deg, self.angle_step_deg)
     }
 
     pub fn good_frame_count(&self) -> usize {
@@ -144,6 +234,9 @@ impl ScanningSubsystem {
         self.auto_capture_running = false;
         self.next_auto_capture_at = None;
         self.capture_in_flight = false;
+        self.turntable_schedule.clear();
+        self.turntable_state = AutoTurntableState::Idle;
+        self.validation_report = None;
         self.last_error = None;
     }
 
@@ -163,6 +256,22 @@ impl ScanningSubsystem {
         }
         format!("scan_{:03}", max_num + 1)
     }
+}
+
+/// Generates the ordered yaw capture angles (default: 0°, 10°, ..., 350° = 36 positions).
+pub fn generate_angle_sequence(rotation_range_deg: f32, angle_step_deg: f32) -> Vec<f32> {
+    let rot = rotation_range_deg.clamp(10.0, 360.0);
+    let step = angle_step_deg.clamp(1.0, 180.0);
+    let count = ((rot / step).round() as usize).max(1);
+    let mut angles = Vec::with_capacity(count);
+    for idx in 0..count {
+        let ang = idx as f32 * step;
+        if ang >= rot - 1e-4 {
+            break;
+        }
+        angles.push((ang * 100.0).round() / 100.0);
+    }
+    angles
 }
 
 /// Parses a binary P6 PPM thumbnail saved by `scan_manager.py` into an `egui::ColorImage`.
@@ -238,5 +347,13 @@ mod tests {
         let next = ScanningSubsystem::next_scan_id(&dir);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(next, "scan_005");
+    }
+
+    #[test]
+    fn generates_default_36_angle_sequence() {
+        let angles = generate_angle_sequence(360.0, 10.0);
+        assert_eq!(angles.len(), 36);
+        assert_eq!(angles.first().copied(), Some(0.0));
+        assert_eq!(angles.last().copied(), Some(350.0));
     }
 }

@@ -116,6 +116,40 @@ def discover_cameras() -> list[CameraDescriptor]:
     return discovered
 
 
+def select_sharpest_frame(
+    frames: list[Any],
+    roi_bbox: list[float] | None = None,
+) -> tuple[Any, float, list[float]]:
+    """Selects the sharpest BGR frame from a burst using Laplacian variance."""
+    if not frames:
+        raise ValueError("Cannot select sharpest frame from an empty burst")
+
+    best_idx = 0
+    best_score = -1.0
+    scores: list[float] = []
+
+    for idx, frame in enumerate(frames):
+        region = frame
+        if roi_bbox and len(roi_bbox) == 4:
+            fh, fw = frame.shape[:2]
+            rx = max(0, int(round(roi_bbox[0] * fw)))
+            ry = max(0, int(round(roi_bbox[1] * fh)))
+            rw = max(16, int(round(roi_bbox[2] * fw)))
+            rh = max(16, int(round(roi_bbox[3] * fh)))
+            crop = frame[ry : min(fh, ry + rh), rx : min(fw, rx + rw)]
+            if crop.size > 0 and crop.shape[0] >= 16 and crop.shape[1] >= 16:
+                region = crop
+
+        gray = cv2.cvtColor(region, cv2.COLOR_BGR2GRAY)
+        score = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        scores.append(round(score, 2))
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    return frames[best_idx], round(best_score, 2), scores
+
+
 def _probe_property(cap: cv2.VideoCapture, prop_id: int) -> dict[str, Any]:
     """Queries an OpenCV property and verifies whether the backend actually reports a value."""
     try:
@@ -146,7 +180,9 @@ class CameraSessionManager:
         self._active_device_id: str | None = None
         self._active_device_info: dict[str, Any] | None = None
         self._frame_lock = threading.Lock()
+        self._frame_cond = threading.Condition(self._frame_lock)
         self._latest_bgr_frame: Any = None
+        self._latest_frame_seq: int = 0
         self.tracker = TargetTracker()
         self.polyhedron_mode: bool = False
         self.polyhedron_recognizer = PolyhedronRecognizer()
@@ -196,6 +232,33 @@ class CameraSessionManager:
                 return None
             return self._latest_bgr_frame.copy()
 
+    def capture_burst_bgr(
+        self,
+        count: int = 5,
+        timeout_s: float = 2.0,
+    ) -> list[Any]:
+        """Collects up to `count` distinct fresh BGR frames from the live stream."""
+        target = max(1, int(count))
+        deadline = time.monotonic() + max(0.2, float(timeout_s))
+        frames: list[Any] = []
+        last_seq = -1
+
+        with self._frame_cond:
+            if self._latest_bgr_frame is None:
+                return []
+            frames.append(self._latest_bgr_frame.copy())
+            last_seq = self._latest_frame_seq
+
+            while len(frames) < target:
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                self._frame_cond.wait(timeout=rem)
+                if self._latest_bgr_frame is not None and self._latest_frame_seq != last_seq:
+                    frames.append(self._latest_bgr_frame.copy())
+                    last_seq = self._latest_frame_seq
+        return frames
+
     def active_camera_info(self) -> dict[str, Any] | None:
         with self._lock:
             return dict(self._active_device_info) if self._active_device_info else None
@@ -241,6 +304,8 @@ class CameraSessionManager:
             "brightness": _probe_property(cap, cv2.CAP_PROP_BRIGHTNESS),
             "contrast": _probe_property(cap, cv2.CAP_PROP_CONTRAST),
             "exposure": _probe_property(cap, cv2.CAP_PROP_EXPOSURE),
+            "focus": _probe_property(cap, cv2.CAP_PROP_FOCUS),
+            "autofocus": _probe_property(cap, cv2.CAP_PROP_AUTOFOCUS),
         }
 
         server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -250,8 +315,10 @@ class CameraSessionManager:
         stream_port = int(server_sock.getsockname()[1])
 
         self._stop_event.clear()
-        with self._frame_lock:
+        with self._frame_cond:
             self._latest_bgr_frame = frame.copy()
+            self._latest_frame_seq += 1
+            self._frame_cond.notify_all()
 
         info = {
             "device_id": device_id,
@@ -284,6 +351,8 @@ class CameraSessionManager:
         brightness: float | None = None,
         contrast: float | None = None,
         exposure: float | None = None,
+        focus: float | None = None,
+        autofocus: float | None = None,
     ) -> dict[str, Any]:
         with self._lock:
             cap = self._cap
@@ -296,11 +365,18 @@ class CameraSessionManager:
                 cap.set(cv2.CAP_PROP_CONTRAST, float(contrast))
             if exposure is not None:
                 cap.set(cv2.CAP_PROP_EXPOSURE, float(exposure))
+            if autofocus is not None:
+                cap.set(cv2.CAP_PROP_AUTOFOCUS, float(autofocus))
+            if focus is not None:
+                cap.set(cv2.CAP_PROP_AUTOFOCUS, 0.0)
+                cap.set(cv2.CAP_PROP_FOCUS, float(focus))
 
             return {
                 "brightness": _probe_property(cap, cv2.CAP_PROP_BRIGHTNESS),
                 "contrast": _probe_property(cap, cv2.CAP_PROP_CONTRAST),
                 "exposure": _probe_property(cap, cv2.CAP_PROP_EXPOSURE),
+                "focus": _probe_property(cap, cv2.CAP_PROP_FOCUS),
+                "autofocus": _probe_property(cap, cv2.CAP_PROP_AUTOFOCUS),
             }
 
     def stop(self) -> bool:
@@ -391,8 +467,10 @@ class CameraSessionManager:
                     continue
 
                 consecutive_failures = 0
-                with self._frame_lock:
+                with self._frame_cond:
                     self._latest_bgr_frame = frame
+                    self._latest_frame_seq += 1
+                    self._frame_cond.notify_all()
 
                 if self.tracker.is_locked:
                     tracked = self.tracker.update(frame)

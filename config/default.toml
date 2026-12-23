@@ -22,6 +22,16 @@ default_baud_rate = 115200
 auto_refresh_ports = false
 connection_timeout_ms = 2000
 
+[scanner]
+rotation_range = 360.0
+angle_step = 10.0
+capture_frames = 5
+settle_time_ms = 500
+camera_resolution = [1280, 720]
+auto_segmentation = true
+reconstruction_method = "visual_hull"
+rev_duration_ms = 12000
+
 [paths]
 data_dir = "data"
 scans_dir = "data/scans"

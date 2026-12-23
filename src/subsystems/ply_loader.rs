@@ -1,5 +1,5 @@
-use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
 use crate::core::error::AppError;
@@ -8,6 +8,116 @@ use crate::core::error::AppError;
 pub struct Point3D {
     pub pos: [f32; 3],
     pub color: [u8; 3],
+}
+
+/// Regular 3D tomographic voxel grid (`dims = [nx, ny, nz]`) storing `[R, G, B, density]` per voxel.
+/// `voxels[z * (ny * nx) + y * nx + x][3] == 0` represents empty exterior air.
+#[derive(Debug, Clone)]
+pub struct VolumeData3D {
+    pub dims: [usize; 3],
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub voxels: Vec<[u8; 4]>,
+}
+
+impl VolumeData3D {
+    pub fn new(
+        dims: [usize; 3],
+        bounds_min: [f32; 3],
+        bounds_max: [f32; 3],
+        voxels: Vec<[u8; 4]>,
+    ) -> Self {
+        debug_assert_eq!(voxels.len(), dims[0] * dims[1] * dims[2]);
+        Self {
+            dims,
+            bounds_min,
+            bounds_max,
+            voxels,
+        }
+    }
+
+    #[inline]
+    pub fn get_voxel(&self, ix: usize, iy: usize, iz: usize) -> [u8; 4] {
+        let [nx, ny, nz] = self.dims;
+        if ix >= nx || iy >= ny || iz >= nz {
+            return [0, 0, 0, 0];
+        }
+        self.voxels[iz * (ny * nx) + iy * nx + ix]
+    }
+
+    /// Trilinearly samples `[R, G, B, density]` at world position `pos`.
+    pub fn sample_trilinear(&self, pos: [f32; 3]) -> [u8; 4] {
+        let [nx, ny, nz] = self.dims;
+        if nx == 0 || ny == 0 || nz == 0 {
+            return [0, 0, 0, 0];
+        }
+        for i in 0..3 {
+            if pos[i] < self.bounds_min[i] || pos[i] > self.bounds_max[i] {
+                return [0, 0, 0, 0];
+            }
+        }
+
+        let map_coord = |p: f32, mn: f32, mx: f32, n: usize| -> (usize, usize, f32) {
+            if n <= 1 || (mx - mn).abs() < 1e-8 {
+                return (0, 0, 0.0);
+            }
+            let norm = ((p - mn) / (mx - mn)).clamp(0.0, 1.0) * (n - 1) as f32;
+            let i0 = (norm.floor() as usize).min(n - 1);
+            let i1 = (i0 + 1).min(n - 1);
+            (i0, i1, norm - i0 as f32)
+        };
+
+        let (x0, x1, tx) = map_coord(pos[0], self.bounds_min[0], self.bounds_max[0], nx);
+        let (y0, y1, ty) = map_coord(pos[1], self.bounds_min[1], self.bounds_max[1], ny);
+        let (z0, z1, tz) = map_coord(pos[2], self.bounds_min[2], self.bounds_max[2], nz);
+
+        let c000 = self.get_voxel(x0, y0, z0);
+        let c100 = self.get_voxel(x1, y0, z0);
+        let c010 = self.get_voxel(x0, y1, z0);
+        let c110 = self.get_voxel(x1, y1, z0);
+        let c001 = self.get_voxel(x0, y0, z1);
+        let c101 = self.get_voxel(x1, y0, z1);
+        let c011 = self.get_voxel(x0, y1, z1);
+        let c111 = self.get_voxel(x1, y1, z1);
+
+        let weights = [
+            (1.0 - tx) * (1.0 - ty) * (1.0 - tz),
+            tx * (1.0 - ty) * (1.0 - tz),
+            (1.0 - tx) * ty * (1.0 - tz),
+            tx * ty * (1.0 - tz),
+            (1.0 - tx) * (1.0 - ty) * tz,
+            tx * (1.0 - ty) * tz,
+            (1.0 - tx) * ty * tz,
+            tx * ty * tz,
+        ];
+        let samples = [c000, c100, c010, c110, c001, c101, c011, c111];
+
+        let mut acc_rgb = [0.0_f32; 3];
+        let mut acc_a = 0.0_f32;
+        let mut fg_weight = 0.0_f32;
+        for (s, &w) in samples.iter().zip(weights.iter()) {
+            let a = s[3] as f32;
+            acc_a += w * a;
+            if s[3] > 0 {
+                let aw = w * (a / 255.0);
+                acc_rgb[0] += aw * s[0] as f32;
+                acc_rgb[1] += aw * s[1] as f32;
+                acc_rgb[2] += aw * s[2] as f32;
+                fg_weight += aw;
+            }
+        }
+
+        let alpha = acc_a.round().clamp(0.0, 255.0) as u8;
+        if alpha < 24 || fg_weight <= 1e-5 {
+            return [0, 0, 0, 0];
+        }
+        [
+            (acc_rgb[0] / fg_weight).round().clamp(0.0, 255.0) as u8,
+            (acc_rgb[1] / fg_weight).round().clamp(0.0, 255.0) as u8,
+            (acc_rgb[2] / fg_weight).round().clamp(0.0, 255.0) as u8,
+            alpha,
+        ]
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -23,6 +133,10 @@ pub struct LoadedModel3D {
     pub bounds_max: [f32; 3],
     pub center: [f32; 3],
     pub radius: f32,
+    /// True when `mesh_triangles` form a closed outward-oriented CCW manifold (enables backface culling).
+    pub closed_surface: bool,
+    /// Optional 3D tomographic density/color volume for multi-slice internal inspection.
+    pub volume: Option<VolumeData3D>,
 }
 
 impl LoadedModel3D {
@@ -72,7 +186,19 @@ impl LoadedModel3D {
             bounds_max,
             center,
             radius,
+            closed_surface: false,
+            volume: None,
         }
+    }
+
+    pub fn with_closed_surface(mut self, closed: bool) -> Self {
+        self.closed_surface = closed;
+        self
+    }
+
+    pub fn with_volume(mut self, volume: Option<VolumeData3D>) -> Self {
+        self.volume = volume;
+        self
     }
 }
 
@@ -86,6 +212,55 @@ enum PlyFormat {
 struct VertexProp {
     name: String,
     ty: String,
+}
+
+/// Writes vertices (with RGB colors) and optional triangle faces to a standard ASCII PLY file.
+pub fn write_ascii_ply(
+    path: &Path,
+    vertices: &[Point3D],
+    triangles: &[[u32; 3]],
+) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| {
+            AppError::StorageError(format!("Cannot create directory '{}': {e}", parent.display()))
+        })?;
+    }
+    let file = File::create(path).map_err(|e| {
+        AppError::StorageError(format!("Cannot create PLY '{}': {e}", path.display()))
+    })?;
+    let mut out = BufWriter::new(file);
+
+    let map_io =
+        |e: std::io::Error| AppError::StorageError(format!("Failed writing PLY file: {e}"));
+
+    writeln!(out, "ply").map_err(map_io)?;
+    writeln!(out, "format ascii 1.0").map_err(map_io)?;
+    writeln!(out, "element vertex {}", vertices.len()).map_err(map_io)?;
+    writeln!(out, "property float x").map_err(map_io)?;
+    writeln!(out, "property float y").map_err(map_io)?;
+    writeln!(out, "property float z").map_err(map_io)?;
+    writeln!(out, "property uchar red").map_err(map_io)?;
+    writeln!(out, "property uchar green").map_err(map_io)?;
+    writeln!(out, "property uchar blue").map_err(map_io)?;
+    if !triangles.is_empty() {
+        writeln!(out, "element face {}", triangles.len()).map_err(map_io)?;
+        writeln!(out, "property list uchar int vertex_indices").map_err(map_io)?;
+    }
+    writeln!(out, "end_header").map_err(map_io)?;
+
+    for v in vertices {
+        writeln!(
+            out,
+            "{:.6} {:.6} {:.6} {} {} {}",
+            v.pos[0], v.pos[1], v.pos[2], v.color[0], v.color[1], v.color[2]
+        )
+        .map_err(map_io)?;
+    }
+    for tri in triangles {
+        writeln!(out, "3 {} {} {}", tri[0], tri[1], tri[2]).map_err(map_io)?;
+    }
+    out.flush().map_err(map_io)?;
+    Ok(())
 }
 
 /// Loads ASCII or binary_little_endian PLY files containing vertices (xyz + optional rgb)
@@ -392,6 +567,34 @@ end_header
         assert_eq!(tris.len(), 1);
         assert_eq!(tris[0], [0, 1, 2]);
         assert_eq!(verts[0].color, [255, 0, 0]);
+    }
+
+    #[test]
+    fn writes_and_reloads_ascii_ply_roundtrip() {
+        let tmp = std::env::temp_dir().join("scanner_studio_roundtrip.ply");
+        let verts = vec![
+            Point3D {
+                pos: [-0.5, 0.0, 0.25],
+                color: [240, 80, 60],
+            },
+            Point3D {
+                pos: [0.5, 0.0, 0.25],
+                color: [60, 200, 120],
+            },
+            Point3D {
+                pos: [0.0, 0.75, -0.25],
+                color: [70, 130, 240],
+            },
+        ];
+        let tris = vec![[0, 1, 2]];
+        write_ascii_ply(&tmp, &verts, &tris).expect("write ascii ply");
+        let (loaded_v, loaded_t) = load_ply_file(&tmp).expect("reload ascii ply");
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(loaded_v.len(), 3);
+        assert_eq!(loaded_t, tris);
+        assert_eq!(loaded_v[1].color, [60, 200, 120]);
+        assert!((loaded_v[2].pos[1] - 0.75).abs() < 1e-4);
     }
 
     #[test]

@@ -2,7 +2,9 @@ use egui::{CornerRadius, Margin, RichText, Stroke};
 
 use crate::core::events::AppEvent;
 use crate::core::module_interface::ModuleContext;
-use crate::subsystems::hardware::{TURNTABLE_MAX_SPEED_PCT, TURNTABLE_MIN_SPEED_PCT};
+use crate::subsystems::hardware::{
+    TURNTABLE_MAX_REV_MS, TURNTABLE_MAX_SPEED_PCT, TURNTABLE_MIN_REV_MS, TURNTABLE_MIN_SPEED_PCT,
+};
 use crate::ui::components::status_badge::{status_badge, BadgeTone};
 use crate::ui::theme::ThemePalette;
 
@@ -187,7 +189,88 @@ pub fn render_turntable_controls(
             if let Some(err) = &ctx.subsystems.hardware.last_error {
                 ui.add_space(4.0);
                 ui.label(RichText::new(err).small().color(p.error));
-            } else if let Some(reply) = &ctx.subsystems.hardware.last_response {
+            }
+
+            ui.add_space(6.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Incremental timed-pulse calibration & manual step controls for Grove A3-A2 rotary motor
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new("Angle Calibration (Grove A3-A2):").strong());
+
+                let mut rev_ms = ctx.subsystems.hardware.rev_duration_ms;
+                ui.label(RichText::new("360° Time (ms):").small().color(p.text_secondary));
+                let rev_resp = ui
+                    .add(
+                        egui::DragValue::new(&mut rev_ms)
+                            .speed(100.0)
+                            .range(TURNTABLE_MIN_REV_MS..=TURNTABLE_MAX_REV_MS),
+                    )
+                    .on_hover_text(
+                        "Measured time (ms) for one full 360° turntable revolution at your scan speed (open-loop DC calibration).",
+                    );
+                if rev_resp.changed() {
+                    ctx.subsystems.hardware.rev_duration_ms = rev_ms;
+                }
+                if rev_resp.drag_stopped() || rev_resp.lost_focus() {
+                    ctx.events.publish(AppEvent::SetTurntableRevDurationRequested { rev_ms });
+                }
+
+                let busy = ctx.subsystems.hardware.is_moving;
+                let step_deg = ctx.subsystems.scanning.angle_step_deg.max(1.0);
+                let can_step = is_connected && !busy;
+
+                if ui
+                    .add_enabled(can_step, egui::Button::new(format!("Step -{step_deg:.0}°")))
+                    .on_hover_text("Rotate backward by one configured angle step using timed PWM pulse")
+                    .clicked()
+                {
+                    ctx.events.publish(AppEvent::MoveTurntableDegreesRequested {
+                        delta_deg: -step_deg,
+                    });
+                }
+                if ui
+                    .add_enabled(can_step, egui::Button::new(format!("Step +{step_deg:.0}°")))
+                    .on_hover_text("Rotate forward by one configured angle step using timed PWM pulse")
+                    .clicked()
+                {
+                    ctx.events.publish(AppEvent::MoveTurntableDegreesRequested {
+                        delta_deg: step_deg,
+                    });
+                }
+                if ui
+                    .add_enabled(can_step, egui::Button::new("Test 360°"))
+                    .on_hover_text(
+                        "Run one full calibrated 360° pulse to verify your 360° Time (ms) setting.",
+                    )
+                    .clicked()
+                {
+                    ctx.events.publish(AppEvent::PulseTurntableMsRequested {
+                        ms: ctx.subsystems.hardware.rev_duration_ms,
+                    });
+                }
+                if ui
+                    .add_enabled(is_connected, egui::Button::new("Zero 0°"))
+                    .on_hover_text("Set current turntable position as 0°")
+                    .clicked()
+                {
+                    ctx.events.publish(AppEvent::ZeroTurntablePositionRequested);
+                }
+
+                let pos_text = if busy {
+                    format!("Moving... ({:.1}°)", ctx.subsystems.hardware.current_angle_deg)
+                } else {
+                    format!("Pos: {:.1}°", ctx.subsystems.hardware.current_angle_deg)
+                };
+                status_badge(
+                    ui,
+                    &pos_text,
+                    if busy { BadgeTone::Accent } else { BadgeTone::Neutral },
+                );
+            });
+
+            if let Some(reply) = &ctx.subsystems.hardware.last_response {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(format!("MCU: {reply}"))

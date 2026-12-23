@@ -44,13 +44,21 @@ impl ReconstructionStage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReconstructionPipeline {
+    VisualHull,
     StandardColmap,
     MulticolorPolyhedron,
 }
 
 impl ReconstructionPipeline {
+    pub const ALL: [Self; 3] = [
+        Self::VisualHull,
+        Self::StandardColmap,
+        Self::MulticolorPolyhedron,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
+            Self::VisualHull => "Visual Hull Silhouette 3D (Turntable)",
             Self::StandardColmap => "Standard Photogrammetry (COLMAP + Open3D)",
             Self::MulticolorPolyhedron => "Multicolored Polyhedron (Color-Face 3D)",
         }
@@ -58,6 +66,7 @@ impl ReconstructionPipeline {
 
     pub fn protocol_name(self) -> &'static str {
         match self {
+            Self::VisualHull => "visual_hull",
             Self::StandardColmap => "standard",
             Self::MulticolorPolyhedron => "polyhedron",
         }
@@ -192,13 +201,23 @@ impl ReconstructionSubsystem {
                     })
                     .unwrap_or(0);
 
-                let pc = dir.join("pointcloud").join("cloud_clean.ply");
+                let pc = {
+                    let p1 = dir.join("pointcloud").join("cloud_clean.ply");
+                    let p2 = dir.join("reconstruction").join("point_cloud.ply");
+                    if p1.is_file() {
+                        Some(p1)
+                    } else if p2.is_file() {
+                        Some(p2)
+                    } else {
+                        None
+                    }
+                };
                 let mesh = dir.join("mesh").join("model.ply");
                 found.push(SavedScanSummary {
                     scan_id,
                     scan_dir: dir,
                     image_count,
-                    point_cloud_path: pc.is_file().then_some(pc),
+                    point_cloud_path: pc,
                     mesh_path: mesh.is_file().then_some(mesh),
                 });
             }
